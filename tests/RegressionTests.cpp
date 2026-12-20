@@ -4,7 +4,11 @@
 // pause menu's "New Game" option (GameManager::simulateRestartForTesting(),
 // which just calls the private startGameFullscreen()) and checks that the
 // per-world-instance containers (roads, blockedPolygons, patrol zones,
-// missions) are rebuilt to the same size every time rather than growing.
+// missions, derived intersections, crosswalks) are rebuilt to the same size
+// every time rather than growing. Stable intersection/crosswalk counts also
+// indirectly confirm IntersectionBuilder's road indices never go stale
+// across a reset (a dangling-reference bug would show up as a crash or
+// inconsistent counts here, not just silent corruption).
 //
 // This requires a real window/GL context (same as the game itself), so it
 // is an integration-level check, not a headless unit test; run it on a
@@ -55,14 +59,18 @@ bool countsEqual(const GameManager::WorldStateCounts& a, const GameManager::Worl
     return a.roads == b.roads &&
         a.blockedPolygons == b.blockedPolygons &&
         a.patrolZones == b.patrolZones &&
-        a.missions == b.missions;
+        a.missions == b.missions &&
+        a.intersections == b.intersections &&
+        a.crosswalks == b.crosswalks;
 }
 
 void printCounts(const GameManager::WorldStateCounts& c) {
     std::cout << "roads=" << c.roads
         << " blockedPolygons=" << c.blockedPolygons
         << " patrolZones=" << c.patrolZones
-        << " missions=" << c.missions;
+        << " missions=" << c.missions
+        << " intersections=" << c.intersections
+        << " crosswalks=" << c.crosswalks;
 }
 
 } // namespace

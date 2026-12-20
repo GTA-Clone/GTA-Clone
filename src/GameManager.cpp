@@ -25,6 +25,7 @@
 #include "Explosion.h"
 #include "KillMission.h"
 #include "SurviveMission.h"
+#include "IntersectionBuilder.h"
 
 using json = nlohmann::json;
 
@@ -208,6 +209,12 @@ void GameManager::processEvents() {
 
             if (event.key.code == sf::Keyboard::F11)
                 setFullscreen(!isFullscreen);
+
+            // Debug overlay: detected intersections (ID/bounds/connected
+            // roads) and crosswalks. Phase 0 groundwork only - purely
+            // visual, no effect on gameplay.
+            if (event.key.code == sf::Keyboard::F9)
+                m_showIntersectionDebug = !m_showIntersectionDebug;
 
             // ESC - toggle pause menu only on fresh press
             if (event.key.code == sf::Keyboard::Escape && !wasEscapePressedLastFrame) {
@@ -799,6 +806,9 @@ void GameManager::render() {
             window.draw(*s->getHintTextIfClose());
     }
 
+    if (m_showIntersectionDebug)
+        renderIntersectionDebugOverlay(window);
+
     window.setView(window.getDefaultView());
     if (m_hud)
         m_hud->draw(window);
@@ -848,6 +858,78 @@ void GameManager::render() {
     }
 #endif
 
+}
+
+void GameManager::renderIntersectionDebugOverlay(sf::RenderTarget& target) {
+    sf::Font* font = nullptr;
+    try {
+        font = &ResourceManager::getInstance().getFont("main");
+    }
+    catch (const std::exception&) {
+        font = nullptr; // draw shapes without labels rather than fail the frame
+    }
+
+    const sf::Color intersectionColor(255, 0, 255, 200);   // magenta: intersections
+    const sf::Color crosswalkColor(255, 255, 0, 220);      // yellow: crosswalks
+    const sf::Color linkColor(0, 255, 255, 150);           // cyan: intersection<->road/crosswalk links
+
+    for (const auto& inter : intersections) {
+        for (std::size_t roadIdx : inter.approachRoadIndices) {
+            if (roadIdx >= roads.size())
+                continue; // defensive: should never happen, see buildIntersections()
+            sf::Vector2f roadCenter(
+                roads[roadIdx].bounds.left + roads[roadIdx].bounds.width / 2.f,
+                roads[roadIdx].bounds.top + roads[roadIdx].bounds.height / 2.f);
+            sf::Vertex line[] = {
+                sf::Vertex(inter.center, linkColor),
+                sf::Vertex(roadCenter, linkColor)
+            };
+            target.draw(line, 2, sf::Lines);
+        }
+
+        sf::RectangleShape box(sf::Vector2f(inter.bounds.width, inter.bounds.height));
+        box.setPosition(inter.bounds.left, inter.bounds.top);
+        box.setFillColor(sf::Color::Transparent);
+        box.setOutlineColor(intersectionColor);
+        box.setOutlineThickness(2.f);
+        target.draw(box);
+
+        sf::CircleShape dot(5.f);
+        dot.setOrigin(5.f, 5.f);
+        dot.setPosition(inter.center);
+        dot.setFillColor(intersectionColor);
+        target.draw(dot);
+
+        if (font) {
+            sf::Text label("ID:" + std::to_string(inter.id)
+                + " roads:" + std::to_string(inter.approachRoadIndices.size())
+                + " xwalks:" + std::to_string(inter.crosswalkIndices.size()),
+                *font, 14);
+            label.setPosition(inter.center.x + 8.f, inter.center.y - 20.f);
+            label.setFillColor(sf::Color::White);
+            label.setOutlineColor(sf::Color::Black);
+            label.setOutlineThickness(1.f);
+            target.draw(label);
+        }
+    }
+
+    for (const auto& cw : crosswalks) {
+        sf::RectangleShape box(sf::Vector2f(cw.bounds.width, cw.bounds.height));
+        box.setPosition(cw.bounds.left, cw.bounds.top);
+        box.setFillColor(sf::Color(255, 255, 0, 60));
+        box.setOutlineColor(crosswalkColor);
+        box.setOutlineThickness(2.f);
+        target.draw(box);
+
+        if (cw.intersectionIndex >= 0 && static_cast<std::size_t>(cw.intersectionIndex) < intersections.size()) {
+            sf::Vector2f cwCenter(cw.bounds.left + cw.bounds.width / 2.f, cw.bounds.top + cw.bounds.height / 2.f);
+            sf::Vertex line[] = {
+                sf::Vertex(cwCenter, linkColor),
+                sf::Vertex(intersections[static_cast<std::size_t>(cw.intersectionIndex)].center, linkColor)
+            };
+            target.draw(line, 2, sf::Lines);
+        }
+    }
 }
 
 void GameManager::loadCollisionRectsFromJSON(const std::string& filename) {
@@ -929,6 +1011,21 @@ void GameManager::loadCollisionRectsFromJSON(const std::string& filename) {
                 missionDestinations[missionId] = { x, y };
             }
         }
+        // Optional layer: absent on maps that predate the traffic-system
+        // groundwork, in which case crosswalkRects simply stays empty and
+        // buildIntersections() still runs (zero crosswalks, intersections
+        // still derived from roads) - no effect on existing maps/gameplay.
+        else if (layer["type"] == "objectgroup" && layer["name"] == "crosswalks") {
+            for (const auto& obj : layer["objects"]) {
+                if (!obj.contains("width") || !obj.contains("height"))
+                    continue;
+                float x = obj["x"];
+                float y = obj["y"];
+                float w = obj["width"];
+                float h = obj["height"];
+                crosswalkRects.emplace_back(x, y, w, h);
+            }
+        }
     }
 
    
@@ -961,11 +1058,36 @@ void GameManager::resetWorldState() {
     missions.clear();
     explosions.clear();
     bloodPuddles.clear();
+    crosswalkRects.clear();
+    intersections.clear();
+    crosswalks.clear();
+}
+
+void GameManager::buildIntersections() {
+    // Must run after loadCollisionRectsFromJSON (roads/crosswalkRects fully
+    // populated) and before anything else takes an index into roads that
+    // might be assumed to outlive this world instance. roads is not
+    // mutated again after this point in startGameFullscreen(), so the
+    // indices IntersectionBuilder hands back stay valid for the rest of
+    // this world's lifetime; resetWorldState() clears everything together
+    // on the next restart rather than leaving stale indices around.
+    IntersectionBuilder::Result result = IntersectionBuilder::build(roads, crosswalkRects);
+    intersections = std::move(result.intersections);
+    crosswalks = std::move(result.crosswalks);
+
+    std::cout << "Intersections detected: " << intersections.size()
+        << " | crosswalks: " << crosswalks.size();
+    if (!result.invalidCrosswalks.empty()) {
+        std::cout << " (" << result.invalidCrosswalks.size()
+            << " crosswalk rect(s) rejected - not on any road)";
+    }
+    std::cout << std::endl;
 }
 
 GameManager::WorldStateCounts GameManager::simulateRestartForTesting() {
     startGameFullscreen();
-    return { roads.size(), blockedPolygons.size(), m_patrolZones.size(), missions.size() };
+    return { roads.size(), blockedPolygons.size(), m_patrolZones.size(), missions.size(),
+        intersections.size(), crosswalks.size() };
 }
 
 void GameManager::startGameFullscreen() {
@@ -992,6 +1114,7 @@ void GameManager::startGameFullscreen() {
 
     loadCollisionRectsFromJSON("resources/map.tmj");
     buildBlockedPolyTree();
+    buildIntersections();
 
     std::cout << "Initializing PathfindingGrid..." << std::endl;
     pathfindingGrid = std::make_unique<PathfindingGrid>(MAP_BOUNDS, PATHFINDING_GRID_SIZE);

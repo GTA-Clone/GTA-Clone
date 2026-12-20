@@ -40749,9 +40749,42 @@
          "visible":true,
          "x":0,
          "y":0
+        },
+        {
+         "draworder":"topdown",
+         "id":24,
+         "name":"crosswalks",
+         "objects":[
+                {
+                 "height":205,
+                 "id":2326,
+                 "name":"",
+                 "rotation":0,
+                 "type":"",
+                 "visible":true,
+                 "width":30,
+                 "x":335,
+                 "y":1471
+                },
+                {
+                 "height":25,
+                 "id":2327,
+                 "name":"",
+                 "rotation":0,
+                 "type":"",
+                 "visible":true,
+                 "width":66,
+                 "x":1599,
+                 "y":3916
+                }],
+         "opacity":1,
+         "type":"objectgroup",
+         "visible":true,
+         "x":0,
+         "y":0
         }],
- "nextlayerid":24,
- "nextobjectid":2326,
+ "nextlayerid":25,
+ "nextobjectid":2328,
  "orientation":"orthogonal",
  "renderorder":"right-down",
  "tiledversion":"1.11.2",

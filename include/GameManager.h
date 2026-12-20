@@ -27,6 +27,8 @@
 #include "KillMission.h"
 #include "SurviveMission.h"
 #include "BloodPuddle.h"
+#include "Intersection.h"
+#include "Crosswalk.h"
 
 enum class GameState {
     Menu,
@@ -59,6 +61,13 @@ public:
     const QuadTree<std::vector<sf::Vector2f>>& getBlockedPolyTree() const { return blockedPolyTree; }
     const sf::View& getGameView() const { return gameView; }
 
+    // Phase 0 (traffic system groundwork): intersections and crosswalks are
+    // derived/validated data, not yet consulted by any gameplay system -
+    // CarManager/PedestrianManager behavior is unchanged. Exposed for the
+    // debug overlay (F9) and for later phases to build on.
+    const std::vector<Intersection>& getIntersections() const { return intersections; }
+    const std::vector<Crosswalk>& getCrosswalks() const { return crosswalks; }
+
     bool isPositionBlocked(const sf::Vector2f& pos) const;
 
     // Diagnostic snapshot of the per-world-instance containers that
@@ -70,6 +79,8 @@ public:
         std::size_t blockedPolygons = 0;
         std::size_t patrolZones = 0;
         std::size_t missions = 0;
+        std::size_t intersections = 0;
+        std::size_t crosswalks = 0;
     };
 
     // Test-only hook: invokes the same restart path used by the death/respawn
@@ -94,6 +105,12 @@ private:
     void setFullscreen(bool fullscreen);
     void loadCollisionRectsFromJSON(const std::string& filename);
     void buildBlockedPolyTree();
+    // Derives intersections from the now-fully-loaded roads list and
+    // validates crosswalkRects against it (see IntersectionBuilder). Must
+    // run after loadCollisionRectsFromJSON and before anything takes
+    // pointers/indices into roads that might outlive this world instance.
+    void buildIntersections();
+    void renderIntersectionDebugOverlay(sf::RenderTarget& target);
     void updatePressStartPosition();
     void renderFrozenGame(sf::RenderTarget& target);
     void displayLoadingScreen(const std::string& message, float initialProgress = 0.0f);
@@ -135,6 +152,10 @@ private:
     //all the storage for all the parts during the running
     std::vector<RoadSegment> roads;
     std::vector<std::vector<sf::Vector2f>> blockedPolygons;
+    std::vector<sf::FloatRect> crosswalkRects;   // raw rects parsed from the "crosswalks" Tiled layer
+    std::vector<Intersection> intersections;     // derived by buildIntersections()
+    std::vector<Crosswalk> crosswalks;           // validated subset of crosswalkRects
+    bool m_showIntersectionDebug = false;        // toggled by F9
     std::vector<std::unique_ptr<Store>> store;
     std::vector<PatrolZone>     m_patrolZones; 
     std::vector<std::unique_ptr<Present>> presents;
