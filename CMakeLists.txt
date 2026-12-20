@@ -35,3 +35,9 @@ set_target_properties(sfml-main sfml-system sfml-window sfml-graphics sfml-audio
 target_link_libraries(${CMAKE_PROJECT_NAME} sfml-graphics sfml-audio sfml-window sfml-system sfml-main)
 
 include (cmake/SFML.cmake)
+
+option (BUILD_REGRESSION_TESTS "Build the regression test executable (tests/)" ON)
+if (BUILD_REGRESSION_TESTS)
+    enable_testing ()
+    add_subdirectory (tests)
+endif()

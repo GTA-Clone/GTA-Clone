@@ -10,6 +10,12 @@ static constexpr float PATHFINDING_GRID_SIZE = 32.0f;
 //size of window
 const unsigned int WINDOW_WIDTH = 1920;
 const unsigned int WINDOW_HEIGHT = 1080;
+
+// FPS cap applied via window.setFramerateLimit(). Some GL drivers (notably
+// software-rendered/X11 setups without a swap-control extension) can't honor
+// vertical sync at all, in which case the render loop would otherwise spin
+// uncapped; this value bounds it regardless of vsync support.
+const unsigned int DEFAULT_FPS_LIMIT = 60;
 const unsigned int MAP_WIDTH = 4640;
 const unsigned int MAP_HEIGHT = 4672;
 

@@ -46,7 +46,7 @@ GameManager::GameManager()
 {
 
     frozenBackgroundTexture.create(window.getSize().x, window.getSize().y);
-    window.setFramerateLimit(60);
+    window.setFramerateLimit(DEFAULT_FPS_LIMIT);
 
     menu = std::make_unique<Menu>(window);
     currentState = GameState::Menu;
@@ -953,9 +953,26 @@ void GameManager::buildBlockedPolyTree() {
 
 
 
+void GameManager::resetWorldState() {
+    roads.clear();
+    blockedPolygons.clear();
+    missionDestinations.clear();
+    m_patrolZones.clear();
+    missions.clear();
+    explosions.clear();
+    bloodPuddles.clear();
+}
+
+GameManager::WorldStateCounts GameManager::simulateRestartForTesting() {
+    startGameFullscreen();
+    return { roads.size(), blockedPolygons.size(), m_patrolZones.size(), missions.size() };
+}
+
 void GameManager::startGameFullscreen() {
- 
+
     isFullscreen = false;
+
+    resetWorldState();
 
     updatePressStartPosition();
 
@@ -1077,7 +1094,7 @@ void GameManager::setFullscreen(bool fullscreen) {
     }
 
     window.create(sf::VideoMode(size.x, size.y), "Top-Down GTA Clone", style);
-    window.setFramerateLimit(60);
+    window.setFramerateLimit(DEFAULT_FPS_LIMIT);
     gameView.setSize(static_cast<float>(WINDOW_WIDTH), static_cast<float>(WINDOW_HEIGHT));
     gameView.setCenter(gameView.getSize().x / 2.f, gameView.getSize().y / 2.f);
     window.setView(gameView);

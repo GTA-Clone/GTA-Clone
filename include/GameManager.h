@@ -60,12 +60,33 @@ public:
     const sf::View& getGameView() const { return gameView; }
 
     bool isPositionBlocked(const sf::Vector2f& pos) const;
-    
-    
+
+    // Diagnostic snapshot of the per-world-instance containers that
+    // startGameFullscreen() repopulates on every restart. Used by the
+    // regression test (tests/RegressionTests.cpp) to verify repeated
+    // deaths/respawns don't duplicate state; safe to call at any time.
+    struct WorldStateCounts {
+        std::size_t roads = 0;
+        std::size_t blockedPolygons = 0;
+        std::size_t patrolZones = 0;
+        std::size_t missions = 0;
+    };
+
+    // Test-only hook: invokes the same restart path used by the death/respawn
+    // flow and the pause menu's "New Game" option, then reports the resulting
+    // container sizes so tests can assert they stay bounded across repeated
+    // restarts. Does not alter gameplay behavior.
+    WorldStateCounts simulateRestartForTesting();
 
 private:
     //function to change the game current position
-    void setupPatrolZones(); 
+    void setupPatrolZones();
+    // Clears the per-world-instance containers that get fully repopulated by
+    // loadCollisionRectsFromJSON/setupPatrolZones/the mission-population loop
+    // in startGameFullscreen(). Must run before that repopulation on every
+    // restart (death respawn, "New Game"), otherwise each restart appends a
+    // fresh copy on top of the previous one instead of replacing it.
+    void resetWorldState();
     void processEvents();
     void update(float dt);
     void render();
