@@ -1,7 +1,8 @@
 ﻿#pragma once
+#include <memory>
 #include "Character.h"
 #include <SFML/Graphics.hpp>
-#include <SFML/Graphics/Rect.hpp> 
+#include <SFML/Graphics/Rect.hpp>
 #include "Constants.h"
 #include "Pathfinder.h"
 #include "AnimationManager.h"

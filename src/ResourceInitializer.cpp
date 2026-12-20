@@ -28,7 +28,7 @@ void ResourceInitializer::loadGameResources() {
 
     // NPC textures
     rm.loadTexture("pedestrian", "resources/NPC.png");
-    rm.loadTexture("police", "resources/PoliceOfficer.png");
+    rm.loadTexture("police", "resources/policeOfficer.png");
 
     
    
@@ -49,7 +49,7 @@ void ResourceInitializer::loadGameResources() {
     // Object Textures
 
     rm.loadTexture("map", "resources/map.png");
- //   rm.loadTexture("bullet", "resources/bullet.png");
+ //   rm.loadTexture("bullet", "resources/Bullet.png");
     rm.loadTexture("car_sheet", "resources/cars_spritesheet.png");
     rm.loadTexture("explosion", "resources/explosion.png");
     rm.loadTexture("blood_puddle", "resources/blood_puddle.png");
@@ -91,10 +91,10 @@ void ResourceInitializer::loadGameResources() {
     rm.loadTexture("Money", "resources/Money.png");
 
     //bullets:
-    rm.loadTexture("bullet_default", "resources/bullet.png"); //pistol or default
+    rm.loadTexture("bullet_default", "resources/Bullet.png"); //pistol or default
     rm.loadTexture("bullet_RPG", "resources/bulletRPG.png");
-    rm.loadTexture("bullet_rifle", "resources/bullet.png");
-    rm.loadTexture("bullet_tank", "resources/bullet.png");
+    rm.loadTexture("bullet_rifle", "resources/Bullet.png");
+    rm.loadTexture("bullet_tank", "resources/Bullet.png");
     rm.loadTexture("PoliceCar", "resources/policeCar.png");
     rm.loadTexture("policeHelicopter", "resources/policeHelicopter.png");
     rm.loadTexture("policeTank", "resources/policeTank.png");
