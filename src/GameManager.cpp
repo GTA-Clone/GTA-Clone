@@ -493,7 +493,7 @@ void GameManager::update(float dt) {
                 }
 
             }
-        pedestrianManager->update(dt, blockedPolygons);
+        pedestrianManager->update(dt, blockedPolygons, RoadNetworkContext{ roads, crosswalks, roadQueryTree });
 
         for (size_t i = 0; i < presents.size(); ) {
             presents[i]->update(dt, blockedPolygons);
@@ -930,6 +930,46 @@ void GameManager::renderIntersectionDebugOverlay(sf::RenderTarget& target) {
             target.draw(line, 2, sf::Lines);
         }
     }
+
+    // Phase 1: pedestrian navigation states. Only non-Wandering pedestrians
+    // are marked - with hundreds of pedestrians on the map, labeling every
+    // one of them (almost always Wandering) would make the overlay useless
+    // clutter; the interesting cases are exactly the ones actively
+    // interacting with a crosswalk/road.
+    if (pedestrianManager) {
+        const sf::Color approachColor(0, 200, 255, 220);  // light blue: approaching a crosswalk
+        const sf::Color crossColor(0, 255, 0, 220);       // green: crossing
+        const sf::Color exitColor(255, 120, 0, 220);      // orange: exiting a road it was found on
+
+        for (const auto& ped : pedestrianManager->getPedestrians()) {
+            PedestrianNavState state = ped->getNavState();
+            if (state == PedestrianNavState::Wandering)
+                continue;
+
+            sf::Color color = approachColor;
+            std::string label = "Approaching";
+            if (state == PedestrianNavState::Crossing) { color = crossColor; label = "Crossing"; }
+            else if (state == PedestrianNavState::ExitingRoad) { color = exitColor; label = "ExitingRoad"; }
+
+            sf::Vector2f pos = ped->getPosition();
+            sf::CircleShape marker(6.f);
+            marker.setOrigin(6.f, 6.f);
+            marker.setPosition(pos);
+            marker.setFillColor(sf::Color::Transparent);
+            marker.setOutlineColor(color);
+            marker.setOutlineThickness(2.f);
+            target.draw(marker);
+
+            if (font) {
+                sf::Text text(label, *font, 12);
+                text.setPosition(pos.x + 8.f, pos.y - 14.f);
+                text.setFillColor(color);
+                text.setOutlineColor(sf::Color::Black);
+                text.setOutlineThickness(1.f);
+                target.draw(text);
+            }
+        }
+    }
 }
 
 void GameManager::loadCollisionRectsFromJSON(const std::string& filename) {
@@ -1075,6 +1115,13 @@ void GameManager::buildIntersections() {
     intersections = std::move(result.intersections);
     crosswalks = std::move(result.crosswalks);
 
+    // Phase 1: rebuild the road spatial index every world reset, storing
+    // indices into 'roads' (see roadQueryTree's declaration comment).
+    roadQueryTree = QuadTree<std::size_t>(sf::FloatRect(0, 0, 4640, 4672));
+    for (std::size_t i = 0; i < roads.size(); ++i) {
+        roadQueryTree.insert(roads[i].bounds, i);
+    }
+
     std::cout << "Intersections detected: " << intersections.size()
         << " | crosswalks: " << crosswalks.size();
     if (!result.invalidCrosswalks.empty()) {
@@ -1088,6 +1135,18 @@ GameManager::WorldStateCounts GameManager::simulateRestartForTesting() {
     startGameFullscreen();
     return { roads.size(), blockedPolygons.size(), m_patrolZones.size(), missions.size(),
         intersections.size(), crosswalks.size() };
+}
+
+void GameManager::advanceSimulationForTesting(float dt, int steps) {
+    // update() gates carManager/policeManager/pedestrianManager behind
+    // m_isAwaitingTaskStart, which is normally cleared by the player
+    // pressing Enter (see processEvents()) - bypass that here so tests can
+    // drive pedestrian simulation without synthesizing window input events.
+    // Test-only: has no effect on real gameplay, which never calls this.
+    m_isAwaitingTaskStart = false;
+    for (int i = 0; i < steps; ++i) {
+        update(dt);
+    }
 }
 
 void GameManager::startGameFullscreen() {

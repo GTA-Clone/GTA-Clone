@@ -1,5 +1,6 @@
 #pragma once
 #include "Pedestrian.h"
+#include "RoadNetworkContext.h"
 #include <vector>
 #include <memory>
 #include "QuadTree.h"
@@ -13,6 +14,14 @@ public:
     void spawnPedestrian(const sf::Vector2f& pos);
     void spawnMultiple(int count, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons, int mapWidth, int mapHeight);
     void update(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons);
+
+    // Road-aware update used once GameManager has a RoadNetworkContext
+    // available (i.e. once buildIntersections() has run). Added as an
+    // overload rather than changing the signature above so any other
+    // caller of the two-param update() keeps working unchanged.
+    void update(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons,
+        const RoadNetworkContext& roadContext);
+
     void draw(sf::RenderTarget& target) const;
     const std::vector<std::unique_ptr<Pedestrian>>& getPedestrians() const;
 
