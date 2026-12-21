@@ -16,19 +16,25 @@ public:
         if (!boundary.intersects(bounds))
             return false;
 
-        if (items.size() < capacity || level >= maxLevel) {
-            items.push_back({ bounds, item });
-            return true;
+        if (level < maxLevel) {
+            if (nodes.empty() && items.size() >= capacity)
+                subdivide();
+
+            // Only push down into a single child if that child's quadrant
+            // fully contains this item's bounds. An item whose bounds merely
+            // intersect (but aren't fully inside) a child's quadrant - e.g. a
+            // road segment spanning two quadrants - must stay at this level:
+            // pushing it into whichever child happens to be tried first would
+            // make it invisible to queries whose range only touches the
+            // *other* quadrant the item actually occupies.
+            for (auto& node : nodes) {
+                if (rectContains(node.boundary, bounds))
+                    return node.insert(bounds, item);
+            }
         }
 
-        if (nodes.empty())
-            subdivide();
-
-        for (auto& node : nodes)
-            if (node.insert(bounds, item))
-                return true;
-
-        return false;
+        items.push_back({ bounds, item });
+        return true;
     }
 
     // Returns a vector of items (by value)
@@ -106,6 +112,13 @@ private:
     int maxLevel;
     std::vector<Item> items;
     std::vector<QuadTree<T>> nodes;
+
+    // True if 'outer' fully encloses 'inner' (not just intersects it).
+    static bool rectContains(const sf::FloatRect& outer, const sf::FloatRect& inner) {
+        return inner.left >= outer.left && inner.top >= outer.top
+            && inner.left + inner.width <= outer.left + outer.width
+            && inner.top + inner.height <= outer.top + outer.height;
+    }
 
     void subdivide() {
         float x = boundary.left;
