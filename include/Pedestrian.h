@@ -129,6 +129,15 @@ private:
     float navStateTimer = 0.f;      // safety-valve: abandon a stuck approach/cross/exit after kMaxNavStateSeconds
     bool hasUsedCrosswalkEver = false; // debug/test observability - set once on first successful crossing
 
+    // The far exit point to steer toward during Crossing, captured once
+    // when Crossing begins (valid only then). RoadAwareness::farExitPoint
+    // picks whichever crosswalk endpoint is farther from a given position -
+    // correct when called once, near the entry, at the start of a crossing,
+    // but recomputing it every frame from the pedestrian's own (moving)
+    // position would flip the target back toward the entry as soon as the
+    // pedestrian gets closer to the true exit than to where it started.
+    sf::Vector2f crossingTarget;
+
     static constexpr float kCrosswalkSearchRadius = 150.f; // how far to look for a legal crossing when blocked by a road
     static constexpr float kArrivalDistance = 8.f;         // "close enough" to a steering target
     static constexpr float kMaxNavStateSeconds = 10.f;     // safety valve against getting stuck mid-maneuver

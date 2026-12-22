@@ -356,6 +356,10 @@ void Pedestrian::updateApproachingCrosswalk(float dt, float stepSize,
         navState = PedestrianNavState::Crossing;
         navStateTimer = 0.f;
         hasUsedCrosswalkEver = true;
+        // Captured once, here, while position is still near the entry -
+        // see crossingTarget's declaration comment for why this must not be
+        // recomputed from a moving position during updateCrossing.
+        crossingTarget = RoadAwareness::farExitPoint(static_cast<std::size_t>(targetCrosswalkIndex), roadContext, position);
         updateAnimationAndRotation(dt);
         return;
     }
@@ -392,8 +396,7 @@ void Pedestrian::updateCrossing(float dt, float stepSize,
         return;
     }
 
-    sf::Vector2f target = RoadAwareness::farExitPoint(static_cast<std::size_t>(targetCrosswalkIndex), roadContext, position);
-    sf::Vector2f toTarget = target - position;
+    sf::Vector2f toTarget = crossingTarget - position;
     float dist = std::sqrt(toTarget.x * toTarget.x + toTarget.y * toTarget.y);
 
     bool arrived = dist < kArrivalDistance;
