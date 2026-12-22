@@ -30,6 +30,8 @@
 #include "Intersection.h"
 #include "Crosswalk.h"
 #include "RoadNetworkContext.h"
+#include "TrafficLightContext.h"
+#include <unordered_map>
 
 enum class GameState {
     Menu,
@@ -69,6 +71,14 @@ public:
     const std::vector<Intersection>& getIntersections() const { return intersections; }
     const std::vector<Crosswalk>& getCrosswalks() const { return crosswalks; }
     PedestrianManager* getPedestrianManager() const { return pedestrianManager.get(); }
+
+    // Phase 3 (traffic lights): 'intersectionHasTrafficLight' is indexed
+    // the same as getIntersections(); 'trafficLights' holds one controller
+    // per controlled intersection, keyed by its index. Both are rebuilt
+    // fresh in buildTrafficLights() every world reset, same as
+    // intersections/crosswalks themselves.
+    const std::vector<bool>& getIntersectionHasTrafficLight() const { return intersectionHasTrafficLight; }
+    const std::unordered_map<std::size_t, TrafficLightController>& getTrafficLights() const { return trafficLights; }
 
     bool isPositionBlocked(const sf::Vector2f& pos) const;
 
@@ -115,6 +125,7 @@ public:
         std::size_t missions = 0;
         std::size_t intersections = 0;
         std::size_t crosswalks = 0;
+        std::size_t trafficLights = 0;
     };
 
     // Test-only hook: invokes the same restart path used by the death/respawn
@@ -144,7 +155,16 @@ private:
     // run after loadCollisionRectsFromJSON and before anything takes
     // pointers/indices into roads that might outlive this world instance.
     void buildIntersections();
+    // Phase 3 (traffic lights): picks a small number of real intersections
+    // (ones with both a horizontal and a vertical approach road, i.e. an
+    // actual crossing rather than a degenerate one-axis "junction") to
+    // control with a TrafficLightController each. Must run after
+    // buildIntersections() (needs 'intersections' and 'roads' populated)
+    // and is rebuilt fresh on every world reset for the same stale-index
+    // reasons as buildIntersections() itself.
+    void buildTrafficLights();
     void renderIntersectionDebugOverlay(sf::RenderTarget& target);
+    void renderTrafficLights(sf::RenderTarget& target);
     void updatePressStartPosition();
     void renderFrozenGame(sf::RenderTarget& target);
     void displayLoadingScreen(const std::string& message, float initialProgress = 0.0f);
@@ -195,6 +215,11 @@ private:
     std::vector<Intersection> intersections;     // derived by buildIntersections()
     std::vector<Crosswalk> crosswalks;           // validated subset of crosswalkRects
     bool m_showIntersectionDebug = false;        // toggled by F9
+
+    // Phase 3 (traffic lights): see getIntersectionHasTrafficLight()/
+    // getTrafficLights()'s declaration comments.
+    std::vector<bool> intersectionHasTrafficLight;
+    std::unordered_map<std::size_t, TrafficLightController> trafficLights;
     std::vector<std::unique_ptr<Store>> store;
     std::vector<PatrolZone>     m_patrolZones; 
     std::vector<std::unique_ptr<Present>> presents;

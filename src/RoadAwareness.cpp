@@ -148,6 +148,44 @@ int findOccupiedCrosswalkAhead(const sf::Vector2f& from, const sf::Vector2f& dir
     return best;
 }
 
+int findControlledIntersectionAhead(const sf::Vector2f& from, const sf::Vector2f& dir, std::size_t roadIndex,
+    const std::vector<Intersection>& intersections, const std::vector<bool>& controlled,
+    float lookahead, float& outDistance)
+{
+    int best = -1;
+    float bestDist = lookahead;
+
+    for (std::size_t i = 0; i < intersections.size() && i < controlled.size(); ++i) {
+        if (!controlled[i])
+            continue;
+
+        const Intersection& inter = intersections[i];
+        bool approaches = false;
+        for (std::size_t r : inter.approachRoadIndices) {
+            if (r == roadIndex) { approaches = true; break; }
+        }
+        if (!approaches)
+            continue;
+
+        sf::Vector2f toCenter = inter.center - from;
+        float alongDist = toCenter.x * dir.x + toCenter.y * dir.y;
+        if (alongDist <= 0.f)
+            continue; // behind the vehicle - not something to brake for
+
+        float halfExtentAlongDir = (std::abs(dir.x) > std::abs(dir.y))
+            ? inter.bounds.width / 2.f : inter.bounds.height / 2.f;
+        float distToNearEdge = std::max(0.f, alongDist - halfExtentAlongDir);
+
+        if (distToNearEdge <= bestDist) {
+            bestDist = distToNearEdge;
+            best = static_cast<int>(i);
+        }
+    }
+
+    outDistance = bestDist;
+    return best;
+}
+
 sf::Vector2f directionOutOfRoad(const sf::Vector2f& point, std::size_t roadIndex, const RoadNetworkContext& ctx) {
     const sf::FloatRect& b = ctx.roads[roadIndex].bounds;
     float distLeft = point.x - b.left;

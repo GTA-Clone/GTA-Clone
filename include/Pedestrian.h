@@ -34,6 +34,11 @@ public:
     void update(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons,
         const RoadNetworkContext& roadContext);
 
+    // Phase 3 (traffic lights): additionally light-aware overload - see
+    // PedestrianManager::update's matching overload declaration comment.
+    void update(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons,
+        const RoadNetworkContext& roadContext, const std::vector<bool>& crosswalkPermitsCrossing);
+
     void draw(sf::RenderTarget& target) override;
     void move(const sf::Vector2f& direction, float dt) override;
 
@@ -75,6 +80,18 @@ public:
         timeSinceLastDirectionChange = 0.f;
     }
 
+    // Test-only hook: directly places the pedestrian into
+    // ApproachingCrosswalk, targeting the given crosswalk index, bypassing
+    // the randomized Wandering trigger that normally leads there - so
+    // tests can deterministically verify Phase 3's light-phase gating in
+    // updateApproachingCrosswalk without depending on wander-direction
+    // randomness. Does not otherwise alter behavior.
+    void setApproachingCrosswalkForTesting(int crosswalkIndex) {
+        navState = PedestrianNavState::ApproachingCrosswalk;
+        targetCrosswalkIndex = crosswalkIndex;
+        navStateTimer = 0.f;
+    }
+
     void onCollision(GameObject&) {};
     void collideWithPresent(Present&) {};
     void collideWithPlayer(Player&) {}
@@ -84,6 +101,14 @@ private:
     bool checkCollision(const sf::Vector2f& currentPos, const sf::Vector2f& nextPos,
                const std::vector<std::vector<sf::Vector2f>>& blockedPolygons, float radius);
 
+    // Shared implementation for both road-aware update() overloads above -
+    // the 3-argument one simply calls this with an empty permits vector,
+    // which updateApproachingCrosswalk treats as "everything permitted"
+    // (see its own comment), so it behaves exactly as it did before
+    // Phase 3 for any caller not yet passing light-phase data.
+    void updateImpl(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons,
+        const RoadNetworkContext& roadContext, const std::vector<bool>& crosswalkPermitsCrossing);
+
     // Phase 1 state-machine handlers, one per PedestrianNavState, each
     // responsible for its own movement decision and for calling
     // updateAnimationAndRotation() when it moves. Wandering reproduces the
@@ -92,8 +117,12 @@ private:
     // approach/cross/exit-a-road-you're-already-on behaviors.
     void updateWandering(float dt, float stepSize,
         const std::vector<std::vector<sf::Vector2f>>& blockedPolygons, const RoadNetworkContext& roadContext);
+    // Phase 3: 'crosswalkPermitsCrossing' is indexed like roadContext.crosswalks;
+    // an out-of-range/empty vector is treated as "always permitted" (see
+    // the definition), preserving Phase 1/2 behavior for uncontrolled crosswalks.
     void updateApproachingCrosswalk(float dt, float stepSize,
-        const std::vector<std::vector<sf::Vector2f>>& blockedPolygons, const RoadNetworkContext& roadContext);
+        const std::vector<std::vector<sf::Vector2f>>& blockedPolygons, const RoadNetworkContext& roadContext,
+        const std::vector<bool>& crosswalkPermitsCrossing);
     void updateCrossing(float dt, float stepSize,
         const std::vector<std::vector<sf::Vector2f>>& blockedPolygons, const RoadNetworkContext& roadContext);
     void updateExitingRoad(float dt, float stepSize,

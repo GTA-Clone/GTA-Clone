@@ -32,6 +32,13 @@ constexpr float kCrosswalkLookaheadDistance = 90.f;
 // Refreshed every frame the hazard persists rather than a fixed duration -
 // see tryYieldForCrosswalk's declaration comment.
 constexpr float kCrosswalkYieldStopSeconds = 0.3f;
+
+// Phase 3 (traffic lights): same "generous relative to AI speed" reasoning
+// as kCrosswalkLookaheadDistance above, but a bit farther out since
+// stopping for a red light should look less abrupt than braking for a
+// pedestrian who just stepped into the road.
+constexpr float kIntersectionLookaheadDistance = 120.f;
+constexpr float kRedLightStopSeconds = 0.3f;
 } // namespace
 using json = nlohmann::json;
 
@@ -71,7 +78,8 @@ QuadTree<RoadSegment>& CarManager::getRoadTree() {
 }
 
 void CarManager::updateImpl(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons, const sf::View& view,
-    const RoadNetworkContext* roadContext, const std::vector<bool>* crosswalkOccupied)
+    const RoadNetworkContext* roadContext, const std::vector<bool>* crosswalkOccupied,
+    const TrafficLightContext* trafficLightContext)
 {
     int nextLaneIndex;
     bool turnFound;
@@ -92,13 +100,15 @@ void CarManager::updateImpl(float dt, const std::vector<std::vector<sf::Vector2f
         // First, call the vehicle's own update method.
         // This handles player input if present, or basic AI movement (like Bezier curve execution if inTurn is true for AI).
         vehicle.update(dt, blockedPolygons);
-        // Yielding vehicles are exempt: they can sit at ~0 speed for several
-        // seconds waiting out a pedestrian, which is far longer than the
-        // brief stopForSeconds(1.f) nearby-vehicle-collision stop below -
-        // without this exemption, a vehicle that happens to scroll off
-        // the view mid-yield gets silently recycled/respawned elsewhere
-        // instead of resuming once the crossing clears.
-        if (!vehicle.hasDriver() && vehicle.getSpeed() < 0.1f && !vehicle.isYieldingForCrosswalk())
+        // Yielding/red-light-stopped vehicles are exempt: they can sit at
+        // ~0 speed for several seconds waiting out a pedestrian or a red
+        // light, which is far longer than the brief stopForSeconds(1.f)
+        // nearby-vehicle-collision stop below - without this exemption, a
+        // vehicle that happens to scroll off the view mid-stop gets
+        // silently recycled/respawned elsewhere instead of resuming once
+        // the hazard clears.
+        if (!vehicle.hasDriver() && vehicle.getSpeed() < 0.1f
+            && !vehicle.isYieldingForCrosswalk() && !vehicle.isStoppedForRedLight())
             vehicle.setDestroyed(true);
         // If a player is driving this vehicle, skip all AI decision-making and pathfinding logic.
         if (vehicle.hasDriver()) {
@@ -127,19 +137,33 @@ void CarManager::updateImpl(float dt, const std::vector<std::vector<sf::Vector2f
             continue;
         }
 
+        // Captured before either check below so both can run and freely
+        // update their own flags without losing track of whether the
+        // vehicle was stopped for ANY reason as of last frame - needed so
+        // the single resumeCruising() call at the bottom fires exactly
+        // once, on the frame neither hazard applies anymore, rather than
+        // each check needing its own copy of that bookkeeping.
+        bool wasStoppedForHazard = vehicle.isYieldingForCrosswalk() || vehicle.isStoppedForRedLight();
+
+        if (roadContext && trafficLightContext) {
+            if (tryStopForRedLight(vehicle, *roadContext, *trafficLightContext))
+                continue;
+        }
+        vehicle.setStoppedForRedLight(false);
+
         if (roadContext && crosswalkOccupied) {
             if (tryYieldForCrosswalk(vehicle, *roadContext, *crosswalkOccupied))
                 continue;
         }
-        // The crossing just cleared (or was never occupied to begin with -
-        // isYieldingForCrosswalk() is false then and this is a no-op): a
-        // vehicle that was actually yielding has speed pinned at 0 by the
-        // repeated stopForSeconds() calls above, with nothing else on the
-        // AI path to raise it back up, so it must be explicitly restored
-        // here or the vehicle would simply sit frozen in place forever.
-        if (vehicle.isYieldingForCrosswalk())
-            vehicle.resumeCruising();
         vehicle.setYieldingForCrosswalk(false);
+
+        // Neither hazard applies this frame: a vehicle that was actually
+        // stopped for one of them has speed pinned at 0 by the repeated
+        // stopForSeconds() calls above, with nothing else on the AI path
+        // to raise it back up, so it must be explicitly restored here or
+        // the vehicle would simply sit frozen in place forever.
+        if (wasStoppedForHazard)
+            vehicle.resumeCruising();
 
         // vehicle.update(dt, blockedPolygons);
 
@@ -268,13 +292,20 @@ void CarManager::updateImpl(float dt, const std::vector<std::vector<sf::Vector2f
 }
 
 void CarManager::update(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons, const sf::View& view) {
-    updateImpl(dt, blockedPolygons, view, nullptr, nullptr);
+    updateImpl(dt, blockedPolygons, view, nullptr, nullptr, nullptr);
 }
 
 void CarManager::update(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons, const sf::View& view,
     const RoadNetworkContext& roadContext, const std::vector<bool>& crosswalkOccupied)
 {
-    updateImpl(dt, blockedPolygons, view, &roadContext, &crosswalkOccupied);
+    updateImpl(dt, blockedPolygons, view, &roadContext, &crosswalkOccupied, nullptr);
+}
+
+void CarManager::update(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons, const sf::View& view,
+    const RoadNetworkContext& roadContext, const std::vector<bool>& crosswalkOccupied,
+    const TrafficLightContext& trafficLightContext)
+{
+    updateImpl(dt, blockedPolygons, view, &roadContext, &crosswalkOccupied, &trafficLightContext);
 }
 
 bool CarManager::tryYieldForCrosswalk(Vehicle& vehicle, const RoadNetworkContext& roadContext,
@@ -308,6 +339,44 @@ bool CarManager::tryYieldForCrosswalk(Vehicle& vehicle, const RoadNetworkContext
 
     vehicle.setYieldingForCrosswalk(true);
     vehicle.stopForSeconds(kCrosswalkYieldStopSeconds);
+    return true;
+}
+
+bool CarManager::tryStopForRedLight(Vehicle& vehicle, const RoadNetworkContext& roadContext,
+    const TrafficLightContext& trafficLightContext)
+{
+    const RoadSegment* currentRoad = vehicle.getCurrentRoad();
+    if (!currentRoad)
+        return false;
+
+    sf::Vector2f dir = dirVecFromString(vehicle.getDirection());
+    if (dir.x == 0.f && dir.y == 0.f)
+        return false;
+
+    // Same position-based re-derivation as tryYieldForCrosswalk above -
+    // see its declaration comment for why this can't just use
+    // vehicle.getCurrentRoad()'s own index.
+    int roadIdx = RoadAwareness::findRoadAt(vehicle.getPosition(), roadContext);
+    if (roadIdx < 0)
+        return false;
+
+    float distance = 0.f;
+    int interIdx = RoadAwareness::findControlledIntersectionAhead(vehicle.getPosition(), dir,
+        static_cast<std::size_t>(roadIdx), trafficLightContext.intersections, trafficLightContext.controlled,
+        kIntersectionLookaheadDistance, distance);
+    if (interIdx < 0)
+        return false;
+
+    auto it = trafficLightContext.controllers.find(static_cast<std::size_t>(interIdx));
+    if (it == trafficLightContext.controllers.end())
+        return false;
+
+    SignalState state = it->second.getStateForDirection(vehicle.getDirection());
+    if (state == SignalState::Green)
+        return false; // clear to go - yellow is treated like red (don't start crossing on it)
+
+    vehicle.setStoppedForRedLight(true);
+    vehicle.stopForSeconds(kRedLightStopSeconds);
     return true;
 }
 

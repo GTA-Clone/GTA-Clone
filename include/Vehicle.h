@@ -40,6 +40,12 @@ public:
     void setYieldingForCrosswalk(bool value) { yieldingForCrosswalk = value; }
     bool isYieldingForCrosswalk() const { return yieldingForCrosswalk; }
 
+    // Phase 3 (traffic lights): same debug/test-observability-only purpose
+    // as setYieldingForCrosswalk above, but for "stopped because of a red
+    // or yellow light" - also never read by any movement logic.
+    void setStoppedForRedLight(bool value) { stoppedForRedLight = value; }
+    bool isStoppedForRedLight() const { return stoppedForRedLight; }
+
     // Phase 2 (vehicle crosswalk yielding): restores normal AI cruising
     // speed. Needed because stop()/stopForSeconds() zero 'speed' and
     // nothing on the AI path ever raises it back up on its own (unlike the
@@ -117,6 +123,7 @@ private:
     bool inTurn = false;
     bool active = false;
     bool yieldingForCrosswalk = false;
+    bool stoppedForRedLight = false;
 
     const RoadSegment* previousRoad = nullptr;
     int currentLaneIndex = 0;
