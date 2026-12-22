@@ -3,6 +3,7 @@
 #include "RoadSegment.h"
 #include "QuadTree.h"
 #include "RoadNetworkContext.h"
+#include "TrafficLightContext.h"
 #include <vector>
 #include <SFML/Graphics.hpp>
 #include <memory>
@@ -27,6 +28,14 @@ public:
     // PedestrianManager::getCrosswalkOccupancy).
     void update(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons, const sf::View& view,
         const RoadNetworkContext& roadContext, const std::vector<bool>& crosswalkOccupied);
+
+    // Phase 3 (traffic lights): additionally road-and-light-aware overload,
+    // used once GameManager also has a TrafficLightContext available.
+    // Added as a further overload for the same zero-impact-on-existing-
+    // callers reason as the one above.
+    void update(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons, const sf::View& view,
+        const RoadNetworkContext& roadContext, const std::vector<bool>& crosswalkOccupied,
+        const TrafficLightContext& trafficLightContext);
 
     void draw(sf::RenderTarget& window);
 
@@ -63,7 +72,8 @@ private:
     // (so it behaves exactly as it did before Phase 2 for any caller not
     // yet passing road/crosswalk data), rather than duplicating this loop.
     void updateImpl(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons, const sf::View& view,
-        const RoadNetworkContext* roadContext, const std::vector<bool>* crosswalkOccupied);
+        const RoadNetworkContext* roadContext, const std::vector<bool>* crosswalkOccupied,
+        const TrafficLightContext* trafficLightContext);
 
     // Phase 2: if 'vehicle' is on a road with an occupied crosswalk ahead
     // within stopping distance, applies a (repeatedly refreshed, not fixed)
@@ -74,6 +84,14 @@ private:
     // (stopForSeconds(1.f) above) already works.
     bool tryYieldForCrosswalk(Vehicle& vehicle, const RoadNetworkContext& roadContext,
         const std::vector<bool>& crosswalkOccupied);
+
+    // Phase 3: if 'vehicle' is on a road approaching a controlled
+    // intersection within stopping distance whose light is currently Red
+    // or Yellow for that road's direction, applies a (repeatedly
+    // refreshed) stop and returns true - same "self-clearing, no separate
+    // resume bookkeeping" shape as tryYieldForCrosswalk above.
+    bool tryStopForRedLight(Vehicle& vehicle, const RoadNetworkContext& roadContext,
+        const TrafficLightContext& trafficLightContext);
 
     sf::Vector2f forwardPoint; // debug
     struct DebugPoint {

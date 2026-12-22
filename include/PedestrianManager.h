@@ -23,6 +23,17 @@ public:
     void update(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons,
         const RoadNetworkContext& roadContext);
 
+    // Phase 3 (traffic lights): additionally light-aware overload, used
+    // once GameManager also has per-crosswalk crossing permission
+    // available (see GameManager::update's computation of
+    // crosswalkPermitsCrossing). Added as a further overload for the same
+    // zero-impact-on-existing-callers reason as the one above.
+    // 'crosswalkPermitsCrossing' is indexed the same as 'crosswalks' -
+    // true (the default for any uncontrolled crosswalk) means a
+    // pedestrian may freely start crossing; false means wait at the curb.
+    void update(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons,
+        const RoadNetworkContext& roadContext, const std::vector<bool>& crosswalkPermitsCrossing);
+
     void draw(sf::RenderTarget& target) const;
     const std::vector<std::unique_ptr<Pedestrian>>& getPedestrians() const;
 

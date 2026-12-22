@@ -58,3 +58,16 @@ target_link_libraries (oop2_ex04_quadtree_tests sfml-graphics sfml-system)
 set_target_properties (oop2_ex04_quadtree_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 
 add_test (NAME QuadTreeUnitTests COMMAND oop2_ex04_quadtree_tests)
+
+# Lightweight unit tests for TrafficLightController: pure logic/time, no
+# SFML dependency at all (the class only uses <string>), so this target
+# links nothing beyond the standard library.
+add_executable (oop2_ex04_trafficlight_tests
+    TrafficLightControllerTests.cpp
+    ../src/TrafficLightController.cpp
+)
+target_compile_features (oop2_ex04_trafficlight_tests PRIVATE cxx_std_23)
+target_include_directories (oop2_ex04_trafficlight_tests PRIVATE ${CMAKE_SOURCE_DIR}/include)
+set_target_properties (oop2_ex04_trafficlight_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+
+add_test (NAME TrafficLightControllerUnitTests COMMAND oop2_ex04_trafficlight_tests)

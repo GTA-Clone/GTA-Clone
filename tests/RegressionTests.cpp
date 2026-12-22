@@ -69,7 +69,8 @@ bool countsEqual(const GameManager::WorldStateCounts& a, const GameManager::Worl
         a.patrolZones == b.patrolZones &&
         a.missions == b.missions &&
         a.intersections == b.intersections &&
-        a.crosswalks == b.crosswalks;
+        a.crosswalks == b.crosswalks &&
+        a.trafficLights == b.trafficLights;
 }
 
 void printCounts(const GameManager::WorldStateCounts& c) {
@@ -78,7 +79,8 @@ void printCounts(const GameManager::WorldStateCounts& c) {
         << " patrolZones=" << c.patrolZones
         << " missions=" << c.missions
         << " intersections=" << c.intersections
-        << " crosswalks=" << c.crosswalks;
+        << " crosswalks=" << c.crosswalks
+        << " trafficLights=" << c.trafficLights;
 }
 
 bool check(bool condition, const std::string& description) {
@@ -1137,6 +1139,478 @@ bool testVehicleSpeedInvariantsAcrossYield(GameManager& game) {
     return pass;
 }
 
+// Phase 3 (traffic lights): deterministic, fully synthetic (no GameManager,
+// no real map) verification of pedestrian/light coordination in
+// Pedestrian::updateApproachingCrosswalk. Uses
+// setApproachingCrosswalkForTesting() to skip straight past the
+// randomized Wandering->ApproachingCrosswalk trigger (already covered by
+// the real-map Phase 1 tests above) so this can focus purely on the new
+// gating behavior: a pedestrian that has arrived at the curb must wait
+// (not abandon the approach, not step onto the road) while crossing isn't
+// permitted, and proceed the instant it is.
+bool testPedestrianWaitsForLightThenCrosses() {
+    bool pass = true;
+
+    RoadSegment road;
+    road.bounds = sf::FloatRect(0.f, 90.f, 300.f, 20.f); // horizontal, y in [90,110]
+    road.direction = "right";
+    road.lanes = 1;
+    std::vector<RoadSegment> roads = { road };
+
+    Crosswalk cw;
+    cw.bounds = sf::FloatRect(100.f, 90.f, 20.f, 20.f); // crosses vertically at x in [100,120]
+    cw.roadIndex = 0;
+    cw.intersectionIndex = -1; // not consulted by this test - permits are hand-built directly
+    std::vector<Crosswalk> crosswalks = { cw };
+
+    QuadTree<std::size_t> roadTree(sf::FloatRect(0.f, 0.f, 4640.f, 4672.f));
+    roadTree.insert(road.bounds, 0);
+    RoadNetworkContext ctx{ roads, crosswalks, roadTree };
+
+    sf::Vector2f approachFrom{ 110.f, 50.f }; // above the road
+    sf::Vector2f entryPoint = RoadAwareness::nearEntryPoint(0, ctx, approachFrom);
+
+    Pedestrian ped(entryPoint); // already at the curb - dist < kArrivalDistance on the very first update
+    ped.setApproachingCrosswalkForTesting(0);
+
+    const float dt = 0.1f;
+    const std::vector<std::vector<sf::Vector2f>> noBlockedPolygons;
+
+    // Not permitted: must wait at the curb, not abandon the approach
+    // (navState stays ApproachingCrosswalk) and not start crossing, for
+    // far longer than kMaxNavStateSeconds (10s) would otherwise tolerate -
+    // this is the specific case the gating's navStateTimer reset exists for.
+    std::vector<bool> notPermitted = { false };
+    bool stayedWaiting = true;
+    for (int s = 0; s < 150; ++s) { // 15 simulated seconds - 50% beyond kMaxNavStateSeconds
+        ped.update(dt, noBlockedPolygons, ctx, notPermitted);
+        if (ped.getNavState() != PedestrianNavState::ApproachingCrosswalk)
+            stayedWaiting = false;
+    }
+    pass &= check(stayedWaiting,
+        "Pedestrian-light test: pedestrian keeps waiting at the curb (does not abandon or start crossing) while crossing isn't permitted");
+    pass &= check(ped.getTargetCrosswalkIndex() == 0,
+        "Pedestrian-light test: pedestrian is still targeting the same crosswalk after a long wait");
+
+    // Now permitted: must proceed into Crossing on the very next update.
+    std::vector<bool> permitted = { true };
+    ped.update(dt, noBlockedPolygons, ctx, permitted);
+    pass &= check(ped.getNavState() == PedestrianNavState::Crossing,
+        "Pedestrian-light test: pedestrian starts crossing as soon as crossing becomes permitted");
+
+    // Scenario verification: a pedestrian already mid-crossing must be
+    // able to safely finish even if the signal changes back against them
+    // (vehicles there turning green again) before they're done -
+    // updateCrossing (unlike updateApproachingCrosswalk) never consults
+    // crosswalkPermitsCrossing at all, by design: once committed to
+    // physically crossing, the pedestrian finishes the crossing
+    // regardless of any later light change; pedestrian safety at that
+    // point is the vehicle side's job (see
+    // testVehicleYieldsToCrossingPedestrianDespiteGreenLight below).
+    for (int s = 0; s < 100 && ped.getNavState() == PedestrianNavState::Crossing; ++s)
+        ped.update(dt, noBlockedPolygons, ctx, notPermitted); // signal flipped back against this pedestrian
+    pass &= check(ped.getNavState() == PedestrianNavState::Wandering,
+        "Pedestrian-light test: a pedestrian already crossing finishes and returns to Wandering even after the signal changes back against them");
+
+    return pass;
+}
+
+// Phase 3 verification: a vehicle must still yield to a pedestrian
+// physically crossing even if that vehicle's own direction currently has
+// a green light - Phase 2's crosswalk-yield mechanism (tryYieldForCrosswalk)
+// is intentionally independent of traffic-light state, acting purely on
+// pedestrian occupancy, so it must keep protecting a mid-crossing
+// pedestrian the light-permission gate on the pedestrian side can no
+// longer help once they've already stepped out (see the previous test's
+// last case). Isolates this from CarManager's own real map/intersections
+// entirely by calling CarManager::update() directly with a fully
+// synthetic RoadNetworkContext/TrafficLightContext, so there's no
+// dependency on a real controlled intersection also having a real
+// crosswalk on one of its roads (the real map's only two crosswalks
+// don't happen to be at either of the two real controlled intersections).
+bool testVehicleYieldsToCrossingPedestrianDespiteGreenLight(GameManager& game) {
+    bool pass = true;
+    CarManager* carManager = game.getCarManager();
+    PedestrianManager* pedManager = game.getPedestrianManager();
+    pass &= check(carManager != nullptr && pedManager != nullptr,
+        "Green-light-yield test: car and pedestrian managers exist");
+    if (!carManager || !pedManager)
+        return pass;
+
+    // Placed well outside the real map's own coordinate range (roughly
+    // 0..4640 x 0..4672, see the QuadTree bounds used throughout this
+    // file) so this synthetic road/crosswalk/intersection can never
+    // overlap or be confused with real map geometry.
+    RoadSegment road;
+    road.bounds = sf::FloatRect(5140.f, 4700.f, 20.f, 300.f); // vertical, x in [5140,5160]
+    road.direction = "up"; // travels toward decreasing y
+    road.lanes = 1;
+    std::vector<RoadSegment> roads = { road };
+
+    Crosswalk cw;
+    cw.bounds = sf::FloatRect(5140.f, 4850.f, 20.f, 20.f);
+    cw.roadIndex = 0;
+    cw.intersectionIndex = 0;
+    std::vector<Crosswalk> crosswalks = { cw };
+
+    QuadTree<std::size_t> roadTree(sf::FloatRect(5000.f, 4500.f, 1000.f, 1000.f));
+    roadTree.insert(road.bounds, 0);
+    RoadNetworkContext roadContext{ roads, crosswalks, roadTree };
+
+    Intersection inter;
+    inter.id = 0;
+    inter.center = { 5150.f, 4860.f };
+    inter.bounds = sf::FloatRect(5130.f, 4840.f, 40.f, 40.f);
+    inter.approachRoadIndices = { 0 };
+    std::vector<Intersection> intersections = { inter };
+    std::vector<bool> controlled = { true };
+
+    // A freshly-constructed controller starts in VerticalGreen (see
+    // TrafficLightController's constructor) - "up" is a vertical
+    // direction, so this road's light is Green from the very first
+    // update() call, with no time advancement needed. If this crosswalk
+    // yield still engages despite that, it cannot be the red-light
+    // mechanism (tryStopForRedLight returns false outright on Green).
+    std::unordered_map<std::size_t, TrafficLightController> controllers;
+    controllers.emplace(0, TrafficLightController());
+    TrafficLightContext trafficLightContext{ intersections, controlled, controllers };
+
+    sf::Vector2f cwCenter(5150.f, 4860.f);
+    sf::Vector2f dirVec(0.f, -1.f); // matches road.direction == "up"
+    sf::Vector2f startPos = cwCenter - dirVec * 100.f; // 100px behind the crosswalk
+    sf::View view(sf::FloatRect(cwCenter.x - 2000.f, cwCenter.y - 2000.f, 4000.f, 4000.f));
+
+    pedManager->spawnPedestrian(cwCenter);
+    Pedestrian* testPed = pedManager->getPedestrians().back().get();
+
+    Vehicle* vehicle = carManager->spawnVehicleForTesting(0, 0, startPos, "up");
+    pass &= check(vehicle != nullptr, "Green-light-yield test: test vehicle spawned successfully");
+    if (!vehicle)
+        return pass;
+
+    const float dt = 0.1f;
+    std::vector<bool> crosswalkOccupied = { true };
+    bool everYieldedDespiteGreen = false;
+    bool everStoppedForRedLight = false;
+    bool droveThroughWhileOccupied = false;
+    for (int s = 0; s < 150; ++s) {
+        testPed->setPosition(cwCenter);
+        carManager->update(dt, {}, view, roadContext, crosswalkOccupied, trafficLightContext);
+        if (vehicle->isYieldingForCrosswalk())
+            everYieldedDespiteGreen = true;
+        if (vehicle->isStoppedForRedLight())
+            everStoppedForRedLight = true;
+        sf::Vector2f toVehicle = vehicle->getPosition() - cwCenter;
+        float progress = toVehicle.x * dirVec.x + toVehicle.y * dirVec.y;
+        if (progress > cw.bounds.width / 2.f + cw.bounds.height / 2.f)
+            droveThroughWhileOccupied = true;
+    }
+    pass &= check(everYieldedDespiteGreen,
+        "Green-light-yield test: vehicle still yields for the physically-occupied crosswalk despite its own green light");
+    pass &= check(!everStoppedForRedLight,
+        "Green-light-yield test: the stop is from the crosswalk-yield mechanism, not the red-light one (light is green throughout)");
+    pass &= check(!droveThroughWhileOccupied,
+        "Green-light-yield test: vehicle never drove through the occupied crosswalk despite having a green light");
+
+    parkVehicleFarAway(vehicle);
+    return pass;
+}
+
+// Phase 3 (traffic lights): integration test on the real map - finds the
+// first intersection buildTrafficLights() actually controlled, picks one
+// of its horizontal approach roads, and verifies a vehicle on that
+// approach stops for a red/yellow light and never drives through, then
+// resumes once the light turns green. Deliberately does not assume any
+// particular phase at the moment this test starts: 'game' is the same
+// long-lived world reused by every test above it, which has already
+// advanced the traffic-light cycle by however much cumulative simulated
+// time those earlier tests happened to consume - so this waits (bounded
+// to just over one full cycle) for a *known* Red state before even
+// spawning the vehicle, rather than assuming a fresh VerticalGreen start.
+// Also implicitly exercises that the crosswalk-yield mechanism from
+// Phase 2 and the red-light mechanism coexist without interfering (both
+// go through the same stop/resume machinery in CarManager::updateImpl).
+bool testVehicleObeysTrafficLight(GameManager& game) {
+    bool pass = true;
+    const auto& intersections = game.getIntersections();
+    const auto& controlled = game.getIntersectionHasTrafficLight();
+    const auto& roads = game.getRoads();
+
+    std::size_t interIdx = intersections.size();
+    for (std::size_t i = 0; i < intersections.size() && i < controlled.size(); ++i) {
+        if (controlled[i]) { interIdx = i; break; }
+    }
+    pass &= check(interIdx < intersections.size(), "Traffic-light test: at least one real intersection is controlled");
+    if (interIdx >= intersections.size())
+        return pass;
+
+    std::size_t horizontalRoadIdx = roads.size();
+    for (std::size_t r : intersections[interIdx].approachRoadIndices) {
+        if (r < roads.size() && (roads[r].direction == "left" || roads[r].direction == "right")) {
+            horizontalRoadIdx = r;
+            break;
+        }
+    }
+    pass &= check(horizontalRoadIdx < roads.size(), "Traffic-light test: the controlled intersection has a horizontal approach road");
+    if (horizontalRoadIdx >= roads.size())
+        return pass;
+
+    const RoadSegment& road = roads[horizontalRoadIdx];
+    sf::Vector2f dirVec = (road.direction == "right") ? sf::Vector2f(1.f, 0.f) : sf::Vector2f(-1.f, 0.f);
+    sf::Vector2f center = intersections[interIdx].center;
+
+    game.setGameViewSizeForTesting({ 4000.f, 4000.f });
+    game.setGameViewCenterForTesting(center);
+
+    const float dt = 0.1f;
+
+    // Wait for a known Red state on this road's axis before spawning
+    // anything, bounded to just over one full default cycle (22s).
+    bool becameRed = false;
+    for (int s = 0; s < 250 && !becameRed; ++s) {
+        game.advanceSimulationForTesting(dt, 1);
+        auto it = game.getTrafficLights().find(interIdx);
+        if (it != game.getTrafficLights().end() && it->second.getStateForDirection(road.direction) == SignalState::Red)
+            becameRed = true;
+    }
+    pass &= check(becameRed, "Traffic-light test: the horizontal approach's light reaches Red within one cycle");
+    if (!becameRed)
+        return pass;
+
+    sf::Vector2f startPos = center - dirVec * 100.f; // within kIntersectionLookaheadDistance (120)
+    CarManager* carManager = game.getCarManager();
+    pass &= check(carManager != nullptr, "Traffic-light test: car manager exists");
+    if (!carManager)
+        return pass;
+    Vehicle* vehicle = carManager->spawnVehicleForTesting(horizontalRoadIdx, 0, startPos, road.direction);
+    pass &= check(vehicle != nullptr, "Traffic-light test: test vehicle spawned successfully");
+    if (!vehicle)
+        return pass;
+
+    bool stoppedForRed = false;
+    bool droveThroughWhileRed = false;
+    // Re-checks the light's state before each step and stops monitoring
+    // the instant it's no longer Red, rather than assuming a fixed time
+    // window stays red - caught Red could be from the short (1s default)
+    // all-red clearance phase, which might flip to green partway through
+    // an otherwise-plausible-looking fixed window.
+    for (int s = 0; s < 150; ++s) { // bounded safety cap - comfortably more than one full cycle
+        auto it = game.getTrafficLights().find(interIdx);
+        bool stillRed = it != game.getTrafficLights().end() && it->second.getStateForDirection(road.direction) == SignalState::Red;
+        if (!stillRed)
+            break;
+        game.advanceSimulationForTesting(dt, 1);
+        if (vehicle->isStoppedForRedLight())
+            stoppedForRed = true;
+        sf::Vector2f toVehicle = vehicle->getPosition() - center;
+        if (toVehicle.x * dirVec.x + toVehicle.y * dirVec.y > 15.f) // past the intersection's near side
+            droveThroughWhileRed = true;
+    }
+    pass &= check(stoppedForRed, "Traffic-light test: vehicle reports stopped for a red light on its approach");
+    pass &= check(!droveThroughWhileRed, "Traffic-light test: vehicle never drove through the intersection while its light was red");
+
+    // Wait (bounded to just over one more full cycle) for the light to
+    // turn green, and confirm the vehicle resumes.
+    bool resumedOnGreen = false;
+    for (int s = 0; s < 250 && !resumedOnGreen; ++s) {
+        game.advanceSimulationForTesting(dt, 1);
+        if (!vehicle->isStoppedForRedLight() && vehicle->getSpeed() > 10.f)
+            resumedOnGreen = true;
+    }
+    pass &= check(resumedOnGreen, "Traffic-light test: vehicle resumes once its direction's light turns green");
+
+    parkVehicleFarAway(vehicle);
+    return pass;
+}
+
+// Phase 3 verification: a vehicle executing a turn (Vehicle::isInTurn(),
+// moving along a fixed bezier curve rather than straight-line AI movement)
+// must still stop before an occupied crosswalk on its destination road,
+// not blindly follow the curve through it. This specifically probes a
+// real risk in how tryYieldForCrosswalk/tryStopForRedLight re-derive a
+// vehicle's road from its *position* (RoadAwareness::findRoadAt) rather
+// than its currentRoad pointer (see those functions' declaration
+// comments): early in a real turn, the vehicle's position can be
+// anywhere along a curve that doesn't exactly track either road's own
+// axis, where findRoadAt may not resolve to any road at all. Uses
+// Vehicle's public startTurn()/setDirectionVec() directly (bypassing
+// CarManager's own randomized turn-selection entirely - lane choice and
+// candidate-road order there use rand()/std::shuffle, so there is no
+// deterministic way to force a *specific* turn through the normal AI
+// path) to build a turn ending on crosswalk 1's own road, approaching
+// from a lateral offset (as if merging in from a side street) rather
+// than straight down that road - crosswalk 1 is used here (not
+// crosswalk 0) because its road's bounds/direction are known-consistent
+// (see testVehicleYieldsForOccupiedCrosswalk's declaration comment);
+// crosswalk 0's own road is a known-unusual junction-box segment whose
+// bounds don't actually line up with a simple "turnFrom offset along the
+// road's own direction" construction the way this test needs.
+bool testTurningVehicleRespectsOccupiedCrosswalk(GameManager& game) {
+    bool pass = true;
+    const Crosswalk* cw = nullptr;
+    const RoadSegment* road = nullptr;
+    sf::Vector2f dirVec, cwCenter;
+    pass &= check(resolveCrosswalk1(game, cw, road, dirVec, cwCenter),
+        "Turning-vehicle test: crosswalk 1 and its road are resolvable");
+    if (!cw || !road)
+        return pass;
+
+    PedestrianManager* pedManager = game.getPedestrianManager();
+    CarManager* carManager = game.getCarManager();
+    pass &= check(pedManager != nullptr && carManager != nullptr,
+        "Turning-vehicle test: pedestrian and car managers exist");
+    if (!pedManager || !carManager)
+        return pass;
+
+    sf::Vector2f lateral = (std::abs(dirVec.x) > std::abs(dirVec.y))
+        ? sf::Vector2f(0.f, 1.f) : sf::Vector2f(1.f, 0.f);
+
+    // Approaches from off to the side (as if merging in from a side
+    // street) and well behind the crosswalk, curving onto the road and
+    // ending just past the crosswalk's far side.
+    sf::Vector2f turnFrom = cwCenter - dirVec * 150.f + lateral * 100.f;
+    sf::Vector2f turnTo = cwCenter + dirVec * 60.f;
+    sf::Vector2f turnControl = cwCenter - dirVec * 60.f + lateral * 50.f;
+
+    game.setGameViewSizeForTesting({ 4000.f, 4000.f });
+    game.setGameViewCenterForTesting(cwCenter);
+
+    pedManager->spawnPedestrian(cwCenter);
+    Pedestrian* testPed = pedManager->getPedestrians().back().get();
+
+    Vehicle* vehicle = carManager->spawnVehicleForTesting(cw->roadIndex, 0, turnFrom, road->direction);
+    pass &= check(vehicle != nullptr, "Turning-vehicle test: test vehicle spawned successfully");
+    if (!vehicle)
+        return pass;
+
+    // Mirror exactly what CarManager's own turn-execution code does when
+    // it commits to a turn (see updateImpl's turnFound branch): set the
+    // new direction/road/lane immediately, then start the bezier curve.
+    vehicle->setDirectionVec(road->direction);
+    vehicle->setCurrentRoad(road);
+    vehicle->setCurrentLaneIndex(0);
+    vehicle->startTurn(turnFrom, turnControl, turnTo);
+    pass &= check(vehicle->isInTurn(), "Turning-vehicle test: vehicle is executing a turn");
+
+    const float dt = 0.1f;
+    bool everStoppedForHazard = false;
+    bool droveThroughWhileOccupied = false;
+    for (int s = 0; s < 150; ++s) {
+        testPed->setPosition(cwCenter);
+        game.advanceSimulationForTesting(dt, 1);
+        if (vehicle->isYieldingForCrosswalk() || vehicle->isStoppedForRedLight())
+            everStoppedForHazard = true;
+        sf::Vector2f toVehicle = vehicle->getPosition() - cwCenter;
+        if (toVehicle.x * dirVec.x + toVehicle.y * dirVec.y > cw->bounds.width / 2.f + cw->bounds.height / 2.f)
+            droveThroughWhileOccupied = true;
+    }
+    pass &= check(everStoppedForHazard, "Turning-vehicle test: a mid-turn vehicle detects and stops for the occupied crosswalk ahead");
+    pass &= check(!droveThroughWhileOccupied, "Turning-vehicle test: a mid-turn vehicle never completes its turn through the occupied crosswalk");
+
+    parkVehicleFarAway(vehicle);
+    return pass;
+}
+
+// Phase 3 verification: traffic lights actually render correctly during
+// live gameplay - not just that the data feeding them is correct, but
+// that GameManager::renderTrafficLights() really draws the right color at
+// the right world position through the real render() path. Captures
+// actual rendered pixels (via the new capturePixelAtWorldPositionForTesting
+// test hook) at both of a controlled intersection's lamp positions and
+// checks them against whatever SignalState its controller currently
+// reports, rather than relying on a human looking at a screenshot.
+bool testTrafficLightsRenderCorrectly(GameManager& game) {
+    bool pass = true;
+    const auto& intersections = game.getIntersections();
+    const auto& controlled = game.getIntersectionHasTrafficLight();
+
+    std::size_t interIdx = intersections.size();
+    for (std::size_t i = 0; i < intersections.size() && i < controlled.size(); ++i) {
+        if (controlled[i]) { interIdx = i; break; }
+    }
+    pass &= check(interIdx < intersections.size(), "Rendering test: at least one real intersection is controlled");
+    if (interIdx >= intersections.size())
+        return pass;
+
+    auto it = game.getTrafficLights().find(interIdx);
+    pass &= check(it != game.getTrafficLights().end(), "Rendering test: a controller exists for the controlled intersection");
+    if (it == game.getTrafficLights().end())
+        return pass;
+
+    sf::Vector2f center = intersections[interIdx].center;
+    game.setGameViewSizeForTesting({ 1920.f, 1080.f });
+    game.setGameViewCenterForTesting(center);
+
+    SignalState vState = it->second.getVerticalState();
+    SignalState hState = it->second.getHorizontalState();
+
+    // Must match GameManager::renderTrafficLights()'s own lamp offsets exactly.
+    sf::Vector2f verticalLampPos = center + sf::Vector2f(-20.f, -35.f);
+    sf::Vector2f horizontalLampPos = center + sf::Vector2f(20.f, -35.f);
+
+    sf::Color verticalPixel = game.capturePixelAtWorldPositionForTesting(verticalLampPos);
+    sf::Color horizontalPixel = game.capturePixelAtWorldPositionForTesting(horizontalLampPos);
+
+    auto matchesState = [](const sf::Color& c, SignalState s) {
+        switch (s) {
+        case SignalState::Green:  return c.g > 150 && c.r < 100 && c.b < 100;
+        case SignalState::Yellow: return c.r > 150 && c.g > 150 && c.b < 100;
+        default:                  return c.r > 150 && c.g < 100 && c.b < 100; // Red
+        }
+    };
+
+    pass &= check(matchesState(verticalPixel, vState),
+        "Rendering test: the vertical lamp's actual rendered pixel color matches its current signal state");
+    pass &= check(matchesState(horizontalPixel, hState),
+        "Rendering test: the horizontal lamp's actual rendered pixel color matches its current signal state");
+
+    return pass;
+}
+
+// Phase 3 (traffic lights): explicitly verifies that a world restart
+// resets every controlled intersection's TrafficLightController back to
+// its initial phase/timer, rather than a stale mid-cycle phase surviving
+// into the new game session. Deliberately advances a controller well off
+// its initial phase first, so this can't pass merely by chance ("it was
+// already at VerticalGreen"). Performs a real restart
+// (simulateRestartForTesting()), so this must run last among the
+// GameManager-based tests - every pointer any earlier test held into the
+// previous world instance is invalidated once this runs.
+bool testTrafficLightsResetOnRestart(GameManager& game) {
+    bool pass = true;
+    const auto& beforeLights = game.getTrafficLights();
+    pass &= check(!beforeLights.empty(), "Traffic-light reset test: at least one intersection is controlled before restarting");
+    if (beforeLights.empty())
+        return pass;
+
+    game.advanceSimulationForTesting(0.1f, 50); // 5 simulated seconds - well into the first phase
+
+    bool anyAdvanced = false;
+    for (const auto& [idx, controller] : game.getTrafficLights()) {
+        if (controller.getPhase() != TrafficLightController::Phase::VerticalGreen
+            || controller.getPhaseTimeRemaining() < 7.9f) {
+            anyAdvanced = true;
+            break;
+        }
+    }
+    pass &= check(anyAdvanced, "Traffic-light reset test: simulating time actually advances a controller's phase/timer");
+
+    game.simulateRestartForTesting();
+
+    const auto& afterLights = game.getTrafficLights();
+    pass &= check(!afterLights.empty(), "Traffic-light reset test: at least one intersection is controlled again after restarting");
+    bool allReset = !afterLights.empty();
+    for (const auto& [idx, controller] : afterLights) {
+        if (controller.getPhase() != TrafficLightController::Phase::VerticalGreen
+            || controller.getPhaseTimeRemaining() < 7.99f) {
+            allReset = false;
+        }
+    }
+    pass &= check(allReset, "Traffic-light reset test: every controller is back at a fresh VerticalGreen phase after restarting");
+
+    return pass;
+}
+
 } // namespace
 
 // Bounded, headless-friendly live-visual smoke check: reaches a fully
@@ -1370,6 +1844,25 @@ int main(int argc, char** argv) {
         if (!testMultipleLanesAllYield(game))
             pass = false;
         if (!testVehicleSpeedInvariantsAcrossYield(game))
+            pass = false;
+
+        // Phase 3 (traffic lights): synthetic pedestrian/light-gating
+        // check does not need 'game' at all; the vehicle-obeys-light check
+        // reuses the same real map/world as the Phase 1/2 checks above.
+        if (!testPedestrianWaitsForLightThenCrosses())
+            pass = false;
+        if (!testVehicleObeysTrafficLight(game))
+            pass = false;
+        if (!testTurningVehicleRespectsOccupiedCrosswalk(game))
+            pass = false;
+        if (!testVehicleYieldsToCrossingPedestrianDespiteGreenLight(game))
+            pass = false;
+        if (!testTrafficLightsRenderCorrectly(game))
+            pass = false;
+
+        // Must run last: performs a real restart, invalidating every
+        // pointer any earlier test above held into the previous world.
+        if (!testTrafficLightsResetOnRestart(game))
             pass = false;
     }
     catch (const std::exception& ex) {

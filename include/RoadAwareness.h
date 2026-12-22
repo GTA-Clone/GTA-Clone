@@ -1,5 +1,6 @@
 #pragma once
 #include "RoadNetworkContext.h"
+#include "Intersection.h"
 #include <SFML/Graphics.hpp>
 #include <vector>
 
@@ -56,5 +57,17 @@ namespace RoadAwareness {
     // enough to actually brake.
     int findOccupiedCrosswalkAhead(const sf::Vector2f& from, const sf::Vector2f& dir, std::size_t roadIndex,
         const RoadNetworkContext& ctx, const std::vector<bool>& occupied, float lookahead, float& outDistance);
+
+    // Phase 3 (traffic lights): index into 'intersections' of the nearest
+    // *controlled* intersection ahead of 'from' (traveling in unit
+    // direction 'dir') that 'roadIndex' approaches, within 'lookahead'
+    // distance, or -1 if none qualifies. Mirrors findOccupiedCrosswalkAhead
+    // above - "ahead" and "controlled" are both required, and 'outDistance'
+    // receives the distance to the intersection's near edge (its stop
+    // line), clamped to >= 0. 'controlled' is indexed the same as
+    // 'intersections' (see TrafficLightContext).
+    int findControlledIntersectionAhead(const sf::Vector2f& from, const sf::Vector2f& dir, std::size_t roadIndex,
+        const std::vector<Intersection>& intersections, const std::vector<bool>& controlled,
+        float lookahead, float& outDistance);
 
 } // namespace RoadAwareness

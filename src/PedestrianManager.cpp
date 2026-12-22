@@ -36,6 +36,18 @@ void PedestrianManager::update(float dt, const std::vector<std::vector<sf::Vecto
         pedestrians.end());
 }
 
+void PedestrianManager::update(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons,
+    const RoadNetworkContext& roadContext, const std::vector<bool>& crosswalkPermitsCrossing)
+{
+    for (auto& ped : pedestrians) {
+        ped->update(dt, blockedPolygons, roadContext, crosswalkPermitsCrossing);
+    }
+
+    pedestrians.erase(std::remove_if(pedestrians.begin(), pedestrians.end(),
+        [](const std::unique_ptr<Pedestrian>& p) { return p->shouldRemove(); }),
+        pedestrians.end());
+}
+
 void PedestrianManager::draw(sf::RenderTarget& target) const {
     for (const auto& ped : pedestrians) {
         ped->draw(target);

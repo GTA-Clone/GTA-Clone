@@ -177,6 +177,18 @@ void Pedestrian::update(float dt, const std::vector<std::vector<sf::Vector2f>>& 
 void Pedestrian::update(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons,
     const RoadNetworkContext& roadContext)
 {
+    updateImpl(dt, blockedPolygons, roadContext, {});
+}
+
+void Pedestrian::update(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons,
+    const RoadNetworkContext& roadContext, const std::vector<bool>& crosswalkPermitsCrossing)
+{
+    updateImpl(dt, blockedPolygons, roadContext, crosswalkPermitsCrossing);
+}
+
+void Pedestrian::updateImpl(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons,
+    const RoadNetworkContext& roadContext, const std::vector<bool>& crosswalkPermitsCrossing)
+{
     if (dying) {
         deathTimer += dt;
         if (deathTimer >= deathDuration) {
@@ -238,7 +250,7 @@ void Pedestrian::update(float dt, const std::vector<std::vector<sf::Vector2f>>& 
         updateExitingRoad(dt, stepSize, blockedPolygons, roadContext);
         break;
     case PedestrianNavState::ApproachingCrosswalk:
-        updateApproachingCrosswalk(dt, stepSize, blockedPolygons, roadContext);
+        updateApproachingCrosswalk(dt, stepSize, blockedPolygons, roadContext, crosswalkPermitsCrossing);
         break;
     case PedestrianNavState::Crossing:
         updateCrossing(dt, stepSize, blockedPolygons, roadContext);
@@ -335,7 +347,8 @@ void Pedestrian::updateWandering(float dt, float stepSize,
 }
 
 void Pedestrian::updateApproachingCrosswalk(float dt, float stepSize,
-    const std::vector<std::vector<sf::Vector2f>>& blockedPolygons, const RoadNetworkContext& roadContext)
+    const std::vector<std::vector<sf::Vector2f>>& blockedPolygons, const RoadNetworkContext& roadContext,
+    const std::vector<bool>& crosswalkPermitsCrossing)
 {
     navStateTimer += dt;
     if (targetCrosswalkIndex < 0 || static_cast<std::size_t>(targetCrosswalkIndex) >= roadContext.crosswalks.size()
@@ -353,6 +366,25 @@ void Pedestrian::updateApproachingCrosswalk(float dt, float stepSize,
     float dist = std::sqrt(toTarget.x * toTarget.x + toTarget.y * toTarget.y);
 
     if (dist < kArrivalDistance) {
+        // Phase 3 (traffic lights): an out-of-range/empty vector (the
+        // common case - most crosswalks aren't at a controlled
+        // intersection) means "always permitted", preserving Phase 1/2
+        // behavior exactly. Only a crosswalk explicitly flagged false
+        // (its vehicle direction currently has the green/yellow) makes
+        // this pedestrian wait at the curb instead of stepping out.
+        bool permitted = static_cast<std::size_t>(targetCrosswalkIndex) >= crosswalkPermitsCrossing.size()
+            || crosswalkPermitsCrossing[targetCrosswalkIndex];
+        if (!permitted) {
+            // Waiting for a knowable, bounded-duration light phase is not
+            // "stuck" - keep resetting the stuck-maneuver safety valve so
+            // it doesn't force an abandonment while correctly waiting for
+            // a green/yellow phase that may legitimately run longer than
+            // kMaxNavStateSeconds.
+            navStateTimer = 0.f;
+            updateAnimationAndRotation(dt);
+            return;
+        }
+
         navState = PedestrianNavState::Crossing;
         navStateTimer = 0.f;
         hasUsedCrosswalkEver = true;

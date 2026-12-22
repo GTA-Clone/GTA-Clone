@@ -454,6 +454,36 @@ void GameManager::update(float dt) {
     if (!m_isAwaitingTaskStart) {
         m_gameTime += sf::seconds(dt * GAME_TIME_SCALE);
 
+        // Phase 3 (traffic lights): advance every controlled intersection's
+        // phase cycle before anything this frame reads its state, so both
+        // carManager and pedestrianManager below see the same, current phase.
+        for (auto& [idx, controller] : trafficLights) {
+            controller.update(dt);
+        }
+
+        // Phase 3: per-crosswalk crossing permission - true (the default,
+        // covering every crosswalk not at a controlled intersection) means
+        // a pedestrian may freely start crossing; false means either its
+        // road's vehicle direction currently has the green/yellow, or
+        // (TrafficLightController::isSafeToCrossForDirection) it's the
+        // specific all-red clearance phase immediately before that same
+        // direction's own green - not safe to step out into even though
+        // it reads Red at this exact instant, since there's only the
+        // brief clearance window left before vehicles there move again.
+        std::vector<bool> crosswalkPermitsCrossing(crosswalks.size(), true);
+        for (std::size_t i = 0; i < crosswalks.size(); ++i) {
+            int interIdx = crosswalks[i].intersectionIndex;
+            if (interIdx < 0 || static_cast<std::size_t>(interIdx) >= intersectionHasTrafficLight.size()
+                || !intersectionHasTrafficLight[static_cast<std::size_t>(interIdx)])
+                continue;
+            if (crosswalks[i].roadIndex >= roads.size())
+                continue;
+            auto it = trafficLights.find(static_cast<std::size_t>(interIdx));
+            if (it == trafficLights.end())
+                continue;
+            crosswalkPermitsCrossing[i] = it->second.isSafeToCrossForDirection(roads[crosswalks[i].roadIndex].direction);
+        }
+
         if (carManager) {
             // Phase 2 (vehicle crosswalk yielding): occupancy reflects
             // pedestrian positions/states as of the end of the previous
@@ -465,7 +495,8 @@ void GameManager::update(float dt) {
             if (pedestrianManager) {
                 std::vector<bool> crosswalkOccupied = pedestrianManager->getCrosswalkOccupancy(crosswalks);
                 carManager->update(dt, blockedPolygons, gameView,
-                    RoadNetworkContext{ roads, crosswalks, roadQueryTree }, crosswalkOccupied);
+                    RoadNetworkContext{ roads, crosswalks, roadQueryTree }, crosswalkOccupied,
+                    TrafficLightContext{ intersections, intersectionHasTrafficLight, trafficLights });
             }
             else {
                 carManager->update(dt, blockedPolygons, gameView);
@@ -508,7 +539,8 @@ void GameManager::update(float dt) {
                 }
 
             }
-        pedestrianManager->update(dt, blockedPolygons, RoadNetworkContext{ roads, crosswalks, roadQueryTree });
+        pedestrianManager->update(dt, blockedPolygons, RoadNetworkContext{ roads, crosswalks, roadQueryTree },
+            crosswalkPermitsCrossing);
 
         for (size_t i = 0; i < presents.size(); ) {
             presents[i]->update(dt, blockedPolygons);
@@ -793,6 +825,7 @@ void GameManager::render() {
 
     if (carManager)
         carManager->draw(window);
+    renderTrafficLights(window);
     if (policeManager)
         policeManager->draw(window);
     if (pedestrianManager)
@@ -873,6 +906,45 @@ void GameManager::render() {
     }
 #endif
 
+}
+
+void GameManager::renderTrafficLights(sf::RenderTarget& target) {
+    // Always drawn (not gated behind m_showIntersectionDebug/F9) - these are
+    // part of the actual game world, the same as roads or crosswalks,
+    // unlike the debug-only overlay below which additionally shows the
+    // underlying phase/timer as text.
+    auto colorFor = [](SignalState s) {
+        switch (s) {
+        case SignalState::Green:  return sf::Color(0, 220, 0);
+        case SignalState::Yellow: return sf::Color(230, 200, 0);
+        default:                 return sf::Color(220, 30, 30);
+        }
+    };
+
+    for (const auto& [idx, controller] : trafficLights) {
+        if (idx >= intersections.size())
+            continue;
+        sf::Vector2f center = intersections[idx].center;
+
+        // Two lamps per controlled intersection - one per conflicting
+        // axis group - offset from center so both are visible at once
+        // rather than drawing one on top of the other.
+        sf::CircleShape verticalLamp(10.f);
+        verticalLamp.setOrigin(10.f, 10.f);
+        verticalLamp.setFillColor(colorFor(controller.getVerticalState()));
+        verticalLamp.setOutlineColor(sf::Color::Black);
+        verticalLamp.setOutlineThickness(2.f);
+        verticalLamp.setPosition(center + sf::Vector2f(-20.f, -35.f));
+        target.draw(verticalLamp);
+
+        sf::CircleShape horizontalLamp(10.f);
+        horizontalLamp.setOrigin(10.f, 10.f);
+        horizontalLamp.setFillColor(colorFor(controller.getHorizontalState()));
+        horizontalLamp.setOutlineColor(sf::Color::Black);
+        horizontalLamp.setOutlineThickness(2.f);
+        horizontalLamp.setPosition(center + sf::Vector2f(20.f, -35.f));
+        target.draw(horizontalLamp);
+    }
 }
 
 void GameManager::renderIntersectionDebugOverlay(sf::RenderTarget& target) {
@@ -1013,6 +1085,59 @@ void GameManager::renderIntersectionDebugOverlay(sf::RenderTarget& target) {
                 target.draw(text);
             }
         }
+
+        // Phase 3: vehicles currently stopped for a red/yellow light -
+        // same marker shape as the crosswalk-yield one above, distinct
+        // color, same clutter reasoning.
+        const sf::Color redLightColor(60, 120, 255, 230); // blue: stopped for a light
+        for (const auto* vehicle : carManager->getVehicles()) {
+            if (!vehicle->isActive() || !vehicle->isStoppedForRedLight())
+                continue;
+
+            sf::Vector2f pos = vehicle->getPosition();
+            sf::CircleShape marker(10.f);
+            marker.setOrigin(10.f, 10.f);
+            marker.setPosition(pos);
+            marker.setFillColor(sf::Color::Transparent);
+            marker.setOutlineColor(redLightColor);
+            marker.setOutlineThickness(2.f);
+            target.draw(marker);
+
+            if (font) {
+                sf::Text text("RedLight", *font, 12);
+                text.setPosition(pos.x + 12.f, pos.y - 16.f);
+                text.setFillColor(redLightColor);
+                text.setOutlineColor(sf::Color::Black);
+                text.setOutlineThickness(1.f);
+                target.draw(text);
+            }
+        }
+    }
+
+    // Phase 3: phase/timer text for each controlled intersection.
+    if (font) {
+        for (const auto& [idx, controller] : trafficLights) {
+            if (idx >= intersections.size())
+                continue;
+            sf::Vector2f center = intersections[idx].center;
+
+            auto stateName = [](SignalState s) {
+                switch (s) {
+                case SignalState::Green:  return "Green";
+                case SignalState::Yellow: return "Yellow";
+                default:                  return "Red";
+                }
+            };
+            std::string info = "V:" + std::string(stateName(controller.getVerticalState()))
+                + " H:" + std::string(stateName(controller.getHorizontalState()))
+                + " t:" + std::to_string(static_cast<int>(controller.getPhaseTimeRemaining() * 10) / 10.f);
+            sf::Text text(info, *font, 14);
+            text.setPosition(center.x - 30.f, center.y - 50.f);
+            text.setFillColor(sf::Color::White);
+            text.setOutlineColor(sf::Color::Black);
+            text.setOutlineThickness(1.f);
+            target.draw(text);
+        }
     }
 }
 
@@ -1145,6 +1270,8 @@ void GameManager::resetWorldState() {
     crosswalkRects.clear();
     intersections.clear();
     crosswalks.clear();
+    intersectionHasTrafficLight.clear();
+    trafficLights.clear();
 }
 
 void GameManager::buildIntersections() {
@@ -1173,12 +1300,44 @@ void GameManager::buildIntersections() {
             << " crosswalk rect(s) rejected - not on any road)";
     }
     std::cout << std::endl;
+
+    buildTrafficLights();
+}
+
+void GameManager::buildTrafficLights() {
+    intersectionHasTrafficLight.assign(intersections.size(), false);
+    trafficLights.clear();
+
+    // "A small number of test intersections" - capped rather than
+    // signalizing every qualifying intersection, per the Phase 3 brief.
+    // Picked in index order (deterministic across restarts, since
+    // IntersectionBuilder always derives intersections in the same order
+    // from the same static map data).
+    constexpr std::size_t kMaxControlledIntersections = 2;
+
+    for (std::size_t i = 0; i < intersections.size() && trafficLights.size() < kMaxControlledIntersections; ++i) {
+        bool hasHorizontal = false;
+        bool hasVertical = false;
+        for (std::size_t roadIdx : intersections[i].approachRoadIndices) {
+            if (roadIdx >= roads.size())
+                continue;
+            const std::string& dir = roads[roadIdx].direction;
+            if (dir == "left" || dir == "right") hasHorizontal = true;
+            else if (dir == "up" || dir == "down") hasVertical = true;
+        }
+        if (hasHorizontal && hasVertical) {
+            intersectionHasTrafficLight[i] = true;
+            trafficLights.emplace(i, TrafficLightController());
+        }
+    }
+
+    std::cout << "Traffic lights enabled at " << trafficLights.size() << " intersection(s)" << std::endl;
 }
 
 GameManager::WorldStateCounts GameManager::simulateRestartForTesting() {
     startGameFullscreen();
     return { roads.size(), blockedPolygons.size(), m_patrolZones.size(), missions.size(),
-        intersections.size(), crosswalks.size() };
+        intersections.size(), crosswalks.size(), trafficLights.size() };
 }
 
 void GameManager::advanceSimulationForTesting(float dt, int steps) {
