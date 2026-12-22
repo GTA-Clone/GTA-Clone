@@ -104,6 +104,35 @@ int main() {
             "Case 6: new green duration (2s) is honored, not the original 8s");
     }
 
+    // --- Case 7: isSafeToCrossForDirection excludes exactly the all-red
+    // phase that immediately precedes that axis's own green, and nothing
+    // else - walks the full phase sequence (1s each) checking both axes
+    // at every phase. ---
+    {
+        TrafficLightController tl(1.f, 1.f, 1.f);
+        using Phase = TrafficLightController::Phase;
+
+        auto checkPhase = [&](Phase expectedPhase, bool verticalSafe, bool horizontalSafe, const std::string& label) {
+            check(tl.getPhase() == expectedPhase, "Case 7: " + label + " - sanity-checking we're in the expected phase");
+            check(tl.isSafeToCrossForDirection("up") == verticalSafe, "Case 7: " + label + " - vertical-road crossing safety");
+            check(tl.isSafeToCrossForDirection("left") == horizontalSafe, "Case 7: " + label + " - horizontal-road crossing safety");
+        };
+
+        checkPhase(Phase::VerticalGreen, false, true, "VerticalGreen (vertical has the green, unsafe; horizontal red and not about to flip)");
+        tl.update(1.01f);
+        checkPhase(Phase::VerticalYellow, false, true, "VerticalYellow (vertical still has right of way, unsafe for pedestrians)");
+        tl.update(1.01f);
+        checkPhase(Phase::AllRed1, true, false, "AllRed1 (precedes HorizontalGreen - safe for vertical, unsafe for horizontal)");
+        tl.update(1.01f);
+        checkPhase(Phase::HorizontalGreen, true, false, "HorizontalGreen (horizontal has the green, unsafe; vertical red and not about to flip)");
+        tl.update(1.01f);
+        checkPhase(Phase::HorizontalYellow, true, false, "HorizontalYellow (horizontal still has right of way, unsafe for pedestrians)");
+        tl.update(1.01f);
+        checkPhase(Phase::AllRed2, false, true, "AllRed2 (precedes VerticalGreen - unsafe for vertical, safe for horizontal)");
+
+        check(!tl.isSafeToCrossForDirection("sideways"), "Case 7: an unrecognized direction is never safe to cross (fail safe)");
+    }
+
     if (g_failures == 0) {
         std::cout << "PASS: all TrafficLightController tests passed\n";
         return 0;
