@@ -83,3 +83,11 @@ SignalState TrafficLightController::getStateForDirection(const std::string& road
         return getHorizontalState();
     return SignalState::Red;
 }
+
+bool TrafficLightController::isSafeToCrossForDirection(const std::string& roadDirection) const {
+    if (roadDirection == "up" || roadDirection == "down")
+        return getVerticalState() == SignalState::Red && phase != Phase::AllRed2;
+    if (roadDirection == "left" || roadDirection == "right")
+        return getHorizontalState() == SignalState::Red && phase != Phase::AllRed1;
+    return false;
+}

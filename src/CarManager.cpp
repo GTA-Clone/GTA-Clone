@@ -39,6 +39,32 @@ constexpr float kCrosswalkYieldStopSeconds = 0.3f;
 // pedestrian who just stepped into the road.
 constexpr float kIntersectionLookaheadDistance = 120.f;
 constexpr float kRedLightStopSeconds = 0.3f;
+
+// Phase 3 verification: a vehicle mid-turn (Vehicle::isInTurn(), moving
+// along a fixed bezier curve) already has its direction string updated to
+// the *destination* road's direction (CarManager sets that at the same
+// moment it starts the turn - see the turnFound branch below), but its
+// *position* can still be physically over the gap between the source and
+// destination road rectangles for part of the curve, where
+// RoadAwareness::findRoadAt(vehicle.getPosition(), ...) resolves to
+// neither. Projecting forward by this distance along the vehicle's
+// (already-updated) direction reaches onto the destination road's bounds
+// for that part of the turn, so a newly-occupied crosswalk or a red light
+// there is still detected rather than silently skipped for however much
+// of the turn the exact current position doesn't resolve to any road.
+constexpr float kTurnRoadProjectionDistance = 40.f;
+
+// Shared by tryYieldForCrosswalk/tryStopForRedLight: resolves the road a
+// vehicle should be evaluated against from its position, with a
+// forward-projected fallback for the mid-turn gap case documented on
+// kTurnRoadProjectionDistance above.
+int resolveVehicleRoadIndex(const Vehicle& vehicle, const sf::Vector2f& dir, const RoadNetworkContext& roadContext) {
+    int roadIdx = RoadAwareness::findRoadAt(vehicle.getPosition(), roadContext);
+    if (roadIdx >= 0)
+        return roadIdx;
+    sf::Vector2f projected = vehicle.getPosition() + dir * kTurnRoadProjectionDistance;
+    return RoadAwareness::findRoadAt(projected, roadContext);
+}
 } // namespace
 using json = nlohmann::json;
 
@@ -325,9 +351,11 @@ bool CarManager::tryYieldForCrosswalk(Vehicle& vehicle, const RoadNetworkContext
     // results can't be correlated back to another container's indices) -
     // but roadContext.roads is built from the same source data in the same
     // order, so re-deriving the road index from the vehicle's *position*
-    // via RoadAwareness::findRoadAt keeps this fully independent of which
-    // specific road-object instance the vehicle happens to be holding.
-    int roadIdx = RoadAwareness::findRoadAt(vehicle.getPosition(), roadContext);
+    // (with a forward-projected fallback for mid-turn gaps - see
+    // resolveVehicleRoadIndex/kTurnRoadProjectionDistance) keeps this fully
+    // independent of which specific road-object instance the vehicle
+    // happens to be holding.
+    int roadIdx = resolveVehicleRoadIndex(vehicle, dir, roadContext);
     if (roadIdx < 0)
         return false;
 
@@ -353,10 +381,10 @@ bool CarManager::tryStopForRedLight(Vehicle& vehicle, const RoadNetworkContext& 
     if (dir.x == 0.f && dir.y == 0.f)
         return false;
 
-    // Same position-based re-derivation as tryYieldForCrosswalk above -
-    // see its declaration comment for why this can't just use
-    // vehicle.getCurrentRoad()'s own index.
-    int roadIdx = RoadAwareness::findRoadAt(vehicle.getPosition(), roadContext);
+    // Same position-based re-derivation (with the same mid-turn
+    // forward-projected fallback) as tryYieldForCrosswalk above - see its
+    // declaration comment and resolveVehicleRoadIndex for why.
+    int roadIdx = resolveVehicleRoadIndex(vehicle, dir, roadContext);
     if (roadIdx < 0)
         return false;
 

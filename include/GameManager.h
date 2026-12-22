@@ -114,6 +114,29 @@ public:
     // player regardless of why they are momentarily stopped.
     void setGameViewSizeForTesting(const sf::Vector2f& size) { gameView.setSize(size); }
 
+    // Test-only: renders one real frame (same render() the main loop
+    // uses - so this exercises the actual, live rendering path, not a
+    // reimplementation of it) and reads back the pixel color at the
+    // given world-space position, via the same world-to-screen mapping
+    // SFML itself uses (sf::RenderWindow::mapCoordsToPixel). Lets a
+    // deterministic test assert "this world position rendered as roughly
+    // this color" - e.g. a traffic light's lamp - without a human looking
+    // at a screenshot. Returns sf::Color::Transparent if the position
+    // maps outside the current window (out of view).
+    sf::Color capturePixelAtWorldPositionForTesting(const sf::Vector2f& worldPos) {
+        render();
+        sf::Vector2i pixel = window.mapCoordsToPixel(worldPos, gameView);
+        sf::Texture tex;
+        tex.create(window.getSize().x, window.getSize().y);
+        tex.update(window);
+        sf::Image img = tex.copyToImage();
+        if (pixel.x < 0 || pixel.y < 0
+            || static_cast<unsigned int>(pixel.x) >= img.getSize().x
+            || static_cast<unsigned int>(pixel.y) >= img.getSize().y)
+            return sf::Color::Transparent;
+        return img.getPixel(static_cast<unsigned int>(pixel.x), static_cast<unsigned int>(pixel.y));
+    }
+
     // Diagnostic snapshot of the per-world-instance containers that
     // startGameFullscreen() repopulates on every restart. Used by the
     // regression test (tests/RegressionTests.cpp) to verify repeated

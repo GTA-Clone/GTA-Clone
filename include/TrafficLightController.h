@@ -66,6 +66,21 @@ public:
     SignalState getVerticalState() const;
     SignalState getHorizontalState() const;
 
+    // Phase 3 (traffic lights) pedestrian coordination: true if a
+    // pedestrian may safely *start* crossing the road belonging to
+    // roadDirection's axis right now. This is deliberately stricter than
+    // "getStateForDirection(...) == Red": that axis is also Red during the
+    // all-red clearance phase that immediately *precedes its own* green
+    // (AllRed2 precedes VerticalGreen; AllRed1 precedes HorizontalGreen -
+    // see the phase-sequence comment above), which would otherwise let a
+    // pedestrian start crossing just before their own crossed road gets a
+    // green light again, with only the brief clearance window left to
+    // finish. Safe to start during the *other* all-red phase (the one that
+    // precedes the *other* axis's green, where this axis stays red for
+    // that entire following green+yellow) and throughout the other axis's
+    // green/yellow. Unrecognized strings are never safe (fail safe).
+    bool isSafeToCrossForDirection(const std::string& roadDirection) const;
+
 private:
     void advancePhase();
 

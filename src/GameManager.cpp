@@ -463,8 +463,13 @@ void GameManager::update(float dt) {
 
         // Phase 3: per-crosswalk crossing permission - true (the default,
         // covering every crosswalk not at a controlled intersection) means
-        // a pedestrian may freely start crossing; false means its road's
-        // vehicle direction currently has the green/yellow, so wait.
+        // a pedestrian may freely start crossing; false means either its
+        // road's vehicle direction currently has the green/yellow, or
+        // (TrafficLightController::isSafeToCrossForDirection) it's the
+        // specific all-red clearance phase immediately before that same
+        // direction's own green - not safe to step out into even though
+        // it reads Red at this exact instant, since there's only the
+        // brief clearance window left before vehicles there move again.
         std::vector<bool> crosswalkPermitsCrossing(crosswalks.size(), true);
         for (std::size_t i = 0; i < crosswalks.size(); ++i) {
             int interIdx = crosswalks[i].intersectionIndex;
@@ -476,8 +481,7 @@ void GameManager::update(float dt) {
             auto it = trafficLights.find(static_cast<std::size_t>(interIdx));
             if (it == trafficLights.end())
                 continue;
-            SignalState vehicleState = it->second.getStateForDirection(roads[crosswalks[i].roadIndex].direction);
-            crosswalkPermitsCrossing[i] = (vehicleState == SignalState::Red);
+            crosswalkPermitsCrossing[i] = it->second.isSafeToCrossForDirection(roads[crosswalks[i].roadIndex].direction);
         }
 
         if (carManager) {
