@@ -31,6 +31,26 @@ public:
     void setDriver(Player* driver);
     void setActive(bool value);
 
+    // Phase 2 (vehicle crosswalk yielding) debug/test observability only -
+    // CarManager sets this each frame alongside the actual stopForSeconds()
+    // call that does the real braking, purely so the F9 overlay (and tests)
+    // can tell "stopped because of a pedestrian crosswalk" apart from other
+    // reasons a vehicle might be stopped (nearby-vehicle collision
+    // avoidance, a scripted stop, etc). Never read by any movement logic.
+    void setYieldingForCrosswalk(bool value) { yieldingForCrosswalk = value; }
+    bool isYieldingForCrosswalk() const { return yieldingForCrosswalk; }
+
+    // Phase 2 (vehicle crosswalk yielding): restores normal AI cruising
+    // speed. Needed because stop()/stopForSeconds() zero 'speed' and
+    // nothing on the AI path ever raises it back up on its own (unlike the
+    // player's accelerate()) - previously invisible because a stopped AI
+    // vehicle simply gets destroyed and respawned elsewhere once its speed
+    // stays near 0 (see the destroy check in CarManager::updateImpl), but
+    // crosswalk-yielding vehicles are deliberately exempted from that so
+    // they resume in place instead of vanishing, which only works if
+    // something restores their speed once the crossing clears.
+    void resumeCruising() { speed = kDefaultCruiseSpeed; }
+
     float getSpeed() const override;
     int getCurrentLaneIndex() const;
    
@@ -73,8 +93,10 @@ protected:
     bool destroyed = false;
 
 private:
+    static constexpr float kDefaultCruiseSpeed = 70.f;
+
     bool parking;
-    Player* m_driver; 
+    Player* m_driver;
 
     std::string currentDirectionStr; 
     sf::Sprite sprite;
@@ -92,8 +114,9 @@ private:
     float turnRate ; 
     float stopTimer ;
   
-    bool inTurn = false; 
+    bool inTurn = false;
     bool active = false;
+    bool yieldingForCrosswalk = false;
 
     const RoadSegment* previousRoad = nullptr;
     int currentLaneIndex = 0;

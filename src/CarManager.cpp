@@ -1,5 +1,6 @@
 #include "CarManager.h"
 #include "ResourceManager.h"
+#include "RoadAwareness.h"
 #include <nlohmann/json.hpp>
 #include <fstream>
 #include <algorithm>
@@ -7,8 +8,31 @@
 #include <iostream>
 #include <algorithm> // std::shuffle
 #include <random>    // std::default_random_engine
-#include "PoliceManager.h" 
+#include "PoliceManager.h"
 #include <memory>
+
+namespace {
+// Matches the direction-vector mapping already used inline in a few places
+// in this file (e.g. when computing a turn's forward point) - factored out
+// once here rather than duplicated a third time for the crosswalk-yield
+// check.
+sf::Vector2f dirVecFromString(const std::string& dir) {
+    if (dir == "up") return { 0.f, -1.f };
+    if (dir == "down") return { 0.f, 1.f };
+    if (dir == "left") return { -1.f, 0.f };
+    if (dir == "right") return { 1.f, 0.f };
+    return { 0.f, 0.f };
+}
+
+// How far ahead (in pixels) a vehicle looks for an occupied crosswalk
+// before starting to brake. Generous relative to typical AI speeds
+// (~70-100px/s) and frame step sizes, so the stop is applied well before
+// the vehicle would otherwise reach the crosswalk's near edge.
+constexpr float kCrosswalkLookaheadDistance = 90.f;
+// Refreshed every frame the hazard persists rather than a fixed duration -
+// see tryYieldForCrosswalk's declaration comment.
+constexpr float kCrosswalkYieldStopSeconds = 0.3f;
+} // namespace
 using json = nlohmann::json;
 
 CarManager::CarManager(PoliceManager& policeMgr)
@@ -46,7 +70,9 @@ QuadTree<RoadSegment>& CarManager::getRoadTree() {
     return roadTree;
 }
 
-void CarManager::update(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons, const sf::View& view) {
+void CarManager::updateImpl(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons, const sf::View& view,
+    const RoadNetworkContext* roadContext, const std::vector<bool>* crosswalkOccupied)
+{
     int nextLaneIndex;
     bool turnFound;
 
@@ -66,7 +92,13 @@ void CarManager::update(float dt, const std::vector<std::vector<sf::Vector2f>>& 
         // First, call the vehicle's own update method.
         // This handles player input if present, or basic AI movement (like Bezier curve execution if inTurn is true for AI).
         vehicle.update(dt, blockedPolygons);
-        if (!vehicle.hasDriver() && vehicle.getSpeed() < 0.1f)
+        // Yielding vehicles are exempt: they can sit at ~0 speed for several
+        // seconds waiting out a pedestrian, which is far longer than the
+        // brief stopForSeconds(1.f) nearby-vehicle-collision stop below -
+        // without this exemption, a vehicle that happens to scroll off
+        // the view mid-yield gets silently recycled/respawned elsewhere
+        // instead of resuming once the crossing clears.
+        if (!vehicle.hasDriver() && vehicle.getSpeed() < 0.1f && !vehicle.isYieldingForCrosswalk())
             vehicle.setDestroyed(true);
         // If a player is driving this vehicle, skip all AI decision-making and pathfinding logic.
         if (vehicle.hasDriver()) {
@@ -94,6 +126,20 @@ void CarManager::update(float dt, const std::vector<std::vector<sf::Vector2f>>& 
         if (hasCollision) {
             continue;
         }
+
+        if (roadContext && crosswalkOccupied) {
+            if (tryYieldForCrosswalk(vehicle, *roadContext, *crosswalkOccupied))
+                continue;
+        }
+        // The crossing just cleared (or was never occupied to begin with -
+        // isYieldingForCrosswalk() is false then and this is a no-op): a
+        // vehicle that was actually yielding has speed pinned at 0 by the
+        // repeated stopForSeconds() calls above, with nothing else on the
+        // AI path to raise it back up, so it must be explicitly restored
+        // here or the vehicle would simply sit frozen in place forever.
+        if (vehicle.isYieldingForCrosswalk())
+            vehicle.resumeCruising();
+        vehicle.setYieldingForCrosswalk(false);
 
         // vehicle.update(dt, blockedPolygons);
 
@@ -219,6 +265,75 @@ void CarManager::update(float dt, const std::vector<std::vector<sf::Vector2f>>& 
             ++i;
         }
     }
+}
+
+void CarManager::update(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons, const sf::View& view) {
+    updateImpl(dt, blockedPolygons, view, nullptr, nullptr);
+}
+
+void CarManager::update(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons, const sf::View& view,
+    const RoadNetworkContext& roadContext, const std::vector<bool>& crosswalkOccupied)
+{
+    updateImpl(dt, blockedPolygons, view, &roadContext, &crosswalkOccupied);
+}
+
+bool CarManager::tryYieldForCrosswalk(Vehicle& vehicle, const RoadNetworkContext& roadContext,
+    const std::vector<bool>& crosswalkOccupied)
+{
+    const RoadSegment* currentRoad = vehicle.getCurrentRoad();
+    if (!currentRoad)
+        return false;
+
+    sf::Vector2f dir = dirVecFromString(vehicle.getDirection());
+    if (dir.x == 0.f && dir.y == 0.f)
+        return false;
+
+    // The vehicle's own currentRoad may point into this CarManager's own
+    // roadTree/roads storage (copies, not GameManager::roads - see
+    // RoadNetworkContext's declaration comment on why QuadTree<T> query
+    // results can't be correlated back to another container's indices) -
+    // but roadContext.roads is built from the same source data in the same
+    // order, so re-deriving the road index from the vehicle's *position*
+    // via RoadAwareness::findRoadAt keeps this fully independent of which
+    // specific road-object instance the vehicle happens to be holding.
+    int roadIdx = RoadAwareness::findRoadAt(vehicle.getPosition(), roadContext);
+    if (roadIdx < 0)
+        return false;
+
+    float distance = 0.f;
+    int cwIdx = RoadAwareness::findOccupiedCrosswalkAhead(vehicle.getPosition(), dir,
+        static_cast<std::size_t>(roadIdx), roadContext, crosswalkOccupied, kCrosswalkLookaheadDistance, distance);
+    if (cwIdx < 0)
+        return false;
+
+    vehicle.setYieldingForCrosswalk(true);
+    vehicle.stopForSeconds(kCrosswalkYieldStopSeconds);
+    return true;
+}
+
+Vehicle* CarManager::spawnVehicleForTesting(std::size_t roadIndex, int laneIndex,
+    const sf::Vector2f& position, const std::string& direction)
+{
+    if (roadIndex >= roads.size())
+        return nullptr;
+
+    Vehicle* car = vehiclePool.getVehicle();
+    if (!car)
+        return nullptr;
+
+    car->setActive(true);
+    car->setDestroyed(false);
+    car->setTexture(ResourceManager::getInstance().getTexture("car_sheet"));
+    car->setTextureRect(sf::IntRect(0, 0, 600, 600));
+    car->setPosition(position);
+    car->setScale(0.05f, 0.05f);
+    car->setDirectionVec(direction);
+    car->setCurrentRoad(&roads[roadIndex]);
+    car->setCurrentLaneIndex(laneIndex);
+
+    addVehicle(car);
+    vehicleTree.insert(sf::FloatRect(position.x, position.y, 1.f, 1.f), vehicles.back());
+    return car;
 }
 
 void CarManager::spawnVehicleOffScreen(const sf::View& view) {

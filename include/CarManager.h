@@ -2,6 +2,7 @@
 #include "Vehicle.h"
 #include "RoadSegment.h"
 #include "QuadTree.h"
+#include "RoadNetworkContext.h"
 #include <vector>
 #include <SFML/Graphics.hpp>
 #include <memory>
@@ -15,6 +16,18 @@ public:
 
     CarManager(PoliceManager& policeMgr);
     void update(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons, const sf::View& view);
+
+    // Phase 2 (vehicle crosswalk yielding): road-aware overload used once
+    // GameManager has a RoadNetworkContext and per-crosswalk occupancy
+    // available. Added as an overload (not a signature change to the one
+    // above) for the same reason Phase 1 added PedestrianManager's
+    // road-aware update() overload instead of changing its signature -
+    // zero impact on any other caller. 'crosswalkOccupied' is indexed the
+    // same as roadContext.crosswalks (see
+    // PedestrianManager::getCrosswalkOccupancy).
+    void update(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons, const sf::View& view,
+        const RoadNetworkContext& roadContext, const std::vector<bool>& crosswalkOccupied);
+
     void draw(sf::RenderTarget& window);
 
     std::vector<Vehicle*>& getVehicles();
@@ -29,8 +42,39 @@ public:
     std::vector<RoadSegment>& getRoads();
     QuadTree<RoadSegment>& getRoadTree();
 
+    // Test-only hook: places a vehicle at an exact position/direction on
+    // roads[roadIndex], bypassing the randomized placement in
+    // spawnVehicleOffScreen/spawnSingleVehicleOnRoad, so tests can
+    // deterministically position a vehicle approaching a specific
+    // crosswalk. 'roadIndex' indexes this CarManager's own roads (see
+    // getRoads()) - the returned vehicle's currentRoad points into that
+    // vector, valid for as long as it isn't resized afterward, the same
+    // index-safety assumption the rest of this class already relies on.
+    // Returns nullptr if the pool has no vehicle available or roadIndex is
+    // out of range. Does not alter any real gameplay spawn behavior.
+    Vehicle* spawnVehicleForTesting(std::size_t roadIndex, int laneIndex,
+        const sf::Vector2f& position, const std::string& direction);
+
 
 private:
+    // Shared implementation for both update() overloads above - the
+    // 3-argument overload simply calls this with roadContext/
+    // crosswalkOccupied null, skipping the crosswalk-yield check entirely
+    // (so it behaves exactly as it did before Phase 2 for any caller not
+    // yet passing road/crosswalk data), rather than duplicating this loop.
+    void updateImpl(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons, const sf::View& view,
+        const RoadNetworkContext* roadContext, const std::vector<bool>* crosswalkOccupied);
+
+    // Phase 2: if 'vehicle' is on a road with an occupied crosswalk ahead
+    // within stopping distance, applies a (repeatedly refreshed, not fixed)
+    // stop and returns true. A vehicle already yielding simply keeps
+    // getting re-stopped each frame the hazard persists, and resumes on its
+    // own the first frame it doesn't - no separate "resume" bookkeeping
+    // needed, matching how the existing nearby-vehicle collision avoidance
+    // (stopForSeconds(1.f) above) already works.
+    bool tryYieldForCrosswalk(Vehicle& vehicle, const RoadNetworkContext& roadContext,
+        const std::vector<bool>& crosswalkOccupied);
+
     sf::Vector2f forwardPoint; // debug
     struct DebugPoint {
         sf::Vector2f pos;

@@ -1,6 +1,7 @@
 #pragma once
 #include "Pedestrian.h"
 #include "RoadNetworkContext.h"
+#include "Crosswalk.h"
 #include <vector>
 #include <memory>
 #include "QuadTree.h"
@@ -24,6 +25,15 @@ public:
 
     void draw(sf::RenderTarget& target) const;
     const std::vector<std::unique_ptr<Pedestrian>>& getPedestrians() const;
+
+    // Phase 2 (vehicle crosswalk yielding): for each crosswalk (indexed the
+    // same as the 'crosswalks' argument), true if any pedestrian is either
+    // standing on its polygon or actively approaching/crossing it - i.e.
+    // "a vehicle on the associated road should not drive through here right
+    // now". Computed fresh each call rather than cached, since pedestrian
+    // positions/states change every frame; cheap relative to the rest of a
+    // frame's work (a handful of crosswalks against the ambient population).
+    std::vector<bool> getCrosswalkOccupancy(const std::vector<Crosswalk>& crosswalks) const;
 
 private:
     std::vector<std::unique_ptr<Pedestrian>> pedestrians;
