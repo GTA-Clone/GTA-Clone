@@ -41,6 +41,15 @@ QuadTree<std::size_t> buildTree(const std::vector<RoadSegment>& roads) {
     return tree;
 }
 
+Intersection makeIntersection(float cx, float cy, float w, float h, std::vector<std::size_t> approaches) {
+    Intersection inter;
+    inter.id = 0;
+    inter.center = { cx, cy };
+    inter.bounds = sf::FloatRect(cx - w / 2.f, cy - h / 2.f, w, h);
+    inter.approachRoadIndices = std::move(approaches);
+    return inter;
+}
+
 } // namespace
 
 int main() {
@@ -215,6 +224,43 @@ int main() {
         float distReversed = -1.f;
         int foundReversed = RoadAwareness::findOccupiedCrosswalkAhead(fromPastAll, dirReversed, 0, ctx, occupied, 1000.f, distReversed);
         check(foundReversed == 2, "Case 7: driving the other way, both crosswalks are now 'ahead' in travel direction and the nearer one (index 2) is chosen");
+    }
+
+    // --- Case 8 (Phase 3): findControlledIntersectionAhead ---
+    {
+        std::vector<Intersection> intersections = {
+            makeIntersection(200.f, 100.f, 40.f, 40.f, { 0 }), // controlled, ahead
+            makeIntersection(400.f, 100.f, 40.f, 40.f, { 0 }), // controlled, ahead, farther
+            makeIntersection(600.f, 100.f, 40.f, 40.f, { 0 }), // NOT controlled
+        };
+
+        sf::Vector2f from{ 100.f, 100.f };
+        sf::Vector2f dir{ 1.f, 0.f };
+
+        std::vector<bool> noneControlled = { false, false, false };
+        float dist = -1.f;
+        int found = RoadAwareness::findControlledIntersectionAhead(from, dir, 0, intersections, noneControlled, 1000.f, dist);
+        check(found == -1, "Case 8: no intersection flagged when none are controlled");
+
+        std::vector<bool> controlled = { true, true, false };
+        found = RoadAwareness::findControlledIntersectionAhead(from, dir, 0, intersections, controlled, 1000.f, dist);
+        check(found == 0, "Case 8: nearest controlled intersection ahead is chosen over a farther one");
+        check(dist > 0.f && dist < 100.f, "Case 8: reported distance is to the near edge (80), not the center (100)");
+
+        float distShort = -1.f;
+        int foundShort = RoadAwareness::findControlledIntersectionAhead(from, dir, 0, intersections, controlled, 50.f, distShort);
+        check(foundShort == -1, "Case 8: a controlled intersection beyond the lookahead distance is not flagged");
+
+        sf::Vector2f fromPastAll{ 500.f, 100.f };
+        float distBehind = -1.f;
+        int foundBehind = RoadAwareness::findControlledIntersectionAhead(fromPastAll, dir, 0, intersections, controlled, 1000.f, distBehind);
+        check(foundBehind == -1, "Case 8: a controlled intersection already behind the vehicle is not flagged");
+
+        // Not approached by this road at all (roadIndex 1 isn't in any
+        // intersection's approachRoadIndices above).
+        float distWrongRoad = -1.f;
+        int foundWrongRoad = RoadAwareness::findControlledIntersectionAhead(from, dir, 1, intersections, controlled, 1000.f, distWrongRoad);
+        check(foundWrongRoad == -1, "Case 8: an intersection not approached by the given road is not flagged");
     }
 
     if (g_failures == 0) {
