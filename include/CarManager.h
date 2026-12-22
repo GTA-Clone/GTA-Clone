@@ -4,6 +4,7 @@
 #include "QuadTree.h"
 #include "RoadNetworkContext.h"
 #include "TrafficLightContext.h"
+#include "IntersectionManagementContext.h"
 #include <vector>
 #include <SFML/Graphics.hpp>
 #include <memory>
@@ -36,6 +37,15 @@ public:
     void update(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons, const sf::View& view,
         const RoadNetworkContext& roadContext, const std::vector<bool>& crosswalkOccupied,
         const TrafficLightContext& trafficLightContext);
+
+    // Phase 4 (intersection management): additionally intersection-
+    // occupancy/right-of-way-aware overload, used once GameManager also
+    // has an IntersectionManagementContext available. Added as a further
+    // overload for the same zero-impact-on-existing-callers reason as the
+    // ones above.
+    void update(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons, const sf::View& view,
+        const RoadNetworkContext& roadContext, const std::vector<bool>& crosswalkOccupied,
+        const TrafficLightContext& trafficLightContext, const IntersectionManagementContext& intersectionContext);
 
     void draw(sf::RenderTarget& window);
 
@@ -73,7 +83,7 @@ private:
     // yet passing road/crosswalk data), rather than duplicating this loop.
     void updateImpl(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons, const sf::View& view,
         const RoadNetworkContext* roadContext, const std::vector<bool>* crosswalkOccupied,
-        const TrafficLightContext* trafficLightContext);
+        const TrafficLightContext* trafficLightContext, const IntersectionManagementContext* intersectionContext);
 
     // Phase 2: if 'vehicle' is on a road with an occupied crosswalk ahead
     // within stopping distance, applies a (repeatedly refreshed, not fixed)
@@ -92,6 +102,17 @@ private:
     // resume bookkeeping" shape as tryYieldForCrosswalk above.
     bool tryStopForRedLight(Vehicle& vehicle, const RoadNetworkContext& roadContext,
         const TrafficLightContext& trafficLightContext);
+
+    // Phase 4: records 'vehicle' as an occupant if it's currently
+    // physically inside a managed intersection's box (never gated in
+    // that case - see IntersectionManager's invariant 1); otherwise, if
+    // it's approaching one within stopping distance, asks the
+    // IntersectionManager for right-of-way and applies a (repeatedly
+    // refreshed) stop - same self-clearing shape as the two functions
+    // above - if denied. Returns true exactly when 'vehicle' was stopped
+    // this frame.
+    bool tryEnterIntersection(Vehicle& vehicle, const RoadNetworkContext& roadContext,
+        const IntersectionManagementContext& intersectionContext);
 
     sf::Vector2f forwardPoint; // debug
     struct DebugPoint {
