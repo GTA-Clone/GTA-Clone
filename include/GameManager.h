@@ -88,6 +88,22 @@ public:
     void renderOneFrameForTesting() { render(); }
     void setGameViewCenterForTesting(const sf::Vector2f& center) { gameView.setCenter(center); }
 
+    // Test-only: widens the game view so a cluster of test-spawned vehicles
+    // near a given point all read as "on screen". CarManager::updateImpl's
+    // destroy-and-recycle safety net (for any AI vehicle whose speed has
+    // dropped near 0 - whether from crosswalk-yielding, which is separately
+    // exempted, or from ordinary nearby-vehicle collision-avoidance, which
+    // is NOT) only triggers once a vehicle is off-screen; a headless test
+    // that never otherwise moves the view would make literally everything
+    // "off-screen" and thus eligible for silent destroy-and-respawn
+    // elsewhere the instant it stops for any non-crosswalk reason - which
+    // would turn a test's held Vehicle* into a dangling reference to
+    // whatever unrelated vehicle the pool later reuses that slot for.
+    // Pairing this with setGameViewCenterForTesting keeps a test's own
+    // vehicles protected exactly as they would be for a real, visible
+    // player regardless of why they are momentarily stopped.
+    void setGameViewSizeForTesting(const sf::Vector2f& size) { gameView.setSize(size); }
+
     // Diagnostic snapshot of the per-world-instance containers that
     // startGameFullscreen() repopulates on every restart. Used by the
     // regression test (tests/RegressionTests.cpp) to verify repeated
