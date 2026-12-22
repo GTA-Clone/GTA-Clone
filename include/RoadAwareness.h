@@ -1,6 +1,7 @@
 #pragma once
 #include "RoadNetworkContext.h"
 #include <SFML/Graphics.hpp>
+#include <vector>
 
 // Pure geometric queries pedestrians (Phase 1) and, eventually, vehicles
 // (Phase 2+) use to reason about roads/crosswalks relative to
@@ -41,5 +42,19 @@ namespace RoadAwareness {
     // crosswalk and needs to leave it directly rather than wander
     // indefinitely.
     sf::Vector2f directionOutOfRoad(const sf::Vector2f& point, std::size_t roadIndex, const RoadNetworkContext& ctx);
+
+    // Phase 2 (vehicle crosswalk yielding): index into ctx.crosswalks of the
+    // nearest *occupied* crosswalk ahead of 'from' (traveling in unit
+    // direction 'dir') associated with 'roadIndex', within 'lookahead'
+    // distance, or -1 if none qualifies. "Ahead" and "occupied" are both
+    // required: a crosswalk behind the vehicle (already passed) or one with
+    // no pedestrian on/entering it is not a reason to stop. 'occupied' is
+    // indexed the same as ctx.crosswalks (see
+    // PedestrianManager::getCrosswalkOccupancy). On a match, 'outDistance'
+    // receives the distance from 'from' to the crosswalk's near edge along
+    // 'dir' (clamped to >= 0), so the caller can decide how close is close
+    // enough to actually brake.
+    int findOccupiedCrosswalkAhead(const sf::Vector2f& from, const sf::Vector2f& dir, std::size_t roadIndex,
+        const RoadNetworkContext& ctx, const std::vector<bool>& occupied, float lookahead, float& outDistance);
 
 } // namespace RoadAwareness

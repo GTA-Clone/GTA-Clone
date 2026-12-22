@@ -176,6 +176,47 @@ int main() {
         check(dir2.y > 0.f && std::abs(dir2.x) < 0.01f, "Case 6: nearest edge from near the bottom is 'down'");
     }
 
+    // --- Case 7 (Phase 2): findOccupiedCrosswalkAhead ---
+    {
+        std::vector<RoadSegment> roads = {
+            makeRoad(0.f, 90.f, 600.f, 20.f, "right"), // horizontal road, y in [90,110]
+        };
+        std::vector<Crosswalk> crosswalks = {
+            { sf::FloatRect(200.f, 90.f, 20.f, 20.f), 0, -1 }, // unoccupied, ahead
+            { sf::FloatRect(300.f, 90.f, 20.f, 20.f), 0, -1 }, // occupied, ahead, nearer than the next one
+            { sf::FloatRect(400.f, 90.f, 20.f, 20.f), 0, -1 }, // occupied, ahead, farther
+        };
+        QuadTree<std::size_t> tree = buildTree(roads);
+        RoadNetworkContext ctx{ roads, crosswalks, tree };
+
+        sf::Vector2f from{ 100.f, 100.f };
+        sf::Vector2f dir{ 1.f, 0.f }; // driving rightward, toward increasing x
+
+        std::vector<bool> noneOccupied = { false, false, false };
+        float dist = -1.f;
+        int found = RoadAwareness::findOccupiedCrosswalkAhead(from, dir, 0, ctx, noneOccupied, 1000.f, dist);
+        check(found == -1, "Case 7: no crosswalk flagged when none are occupied");
+
+        std::vector<bool> occupied = { false, true, true };
+        found = RoadAwareness::findOccupiedCrosswalkAhead(from, dir, 0, ctx, occupied, 1000.f, dist);
+        check(found == 1, "Case 7: nearest occupied crosswalk ahead is chosen over a farther occupied one");
+        check(dist > 0.f && dist < 210.f, "Case 7: reported distance is to the near edge (200), not the center (210) or the far crosswalk");
+
+        float distShort = -1.f;
+        int foundShort = RoadAwareness::findOccupiedCrosswalkAhead(from, dir, 0, ctx, occupied, 50.f, distShort);
+        check(foundShort == -1, "Case 7: an occupied crosswalk beyond the lookahead distance is not flagged");
+
+        sf::Vector2f fromPastAll{ 500.f, 100.f };
+        float distBehind = -1.f;
+        int foundBehind = RoadAwareness::findOccupiedCrosswalkAhead(fromPastAll, dir, 0, ctx, occupied, 1000.f, distBehind);
+        check(foundBehind == -1, "Case 7: an occupied crosswalk already behind the vehicle is not flagged");
+
+        sf::Vector2f dirReversed{ -1.f, 0.f };
+        float distReversed = -1.f;
+        int foundReversed = RoadAwareness::findOccupiedCrosswalkAhead(fromPastAll, dirReversed, 0, ctx, occupied, 1000.f, distReversed);
+        check(foundReversed == 2, "Case 7: driving the other way, both crosswalks are now 'ahead' in travel direction and the nearer one (index 2) is chosen");
+    }
+
     if (g_failures == 0) {
         std::cout << "PASS: all RoadAwareness tests passed\n";
         return 0;

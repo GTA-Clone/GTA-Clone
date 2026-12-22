@@ -13,7 +13,7 @@
 using json = nlohmann::json;
 
 Vehicle::Vehicle() : m_driver(nullptr), parking(false), bezierT(0.f), 
-bezierSpeed(0.0004f),speed(70.f),angle(0.f), accelerationRate(50.f),decelerationRate(80.f),
+bezierSpeed(0.0004f),speed(kDefaultCruiseSpeed),angle(0.f), accelerationRate(50.f),decelerationRate(80.f),
 maxSpeed(200.f),reverseSpeed(- 50.f),turnRate(90.f), stopTimer(0.f),inTurn(false), active(false) {
     sprite.setTexture(ResourceManager::getInstance().getTexture("car_sheet"));
     sprite.setTextureRect(sf::IntRect(0, 0, 600, 600));

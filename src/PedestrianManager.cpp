@@ -46,6 +46,38 @@ const std::vector<std::unique_ptr<Pedestrian>>& PedestrianManager::getPedestrian
     return pedestrians;
 }
 
+std::vector<bool> PedestrianManager::getCrosswalkOccupancy(const std::vector<Crosswalk>& crosswalks) const {
+    std::vector<bool> occupied(crosswalks.size(), false);
+    for (const auto& ped : pedestrians) {
+        if (ped->isDead())
+            continue;
+
+        // Actively approaching/crossing a specific crosswalk counts as
+        // occupying it even before the pedestrian's position is literally
+        // within its polygon - a vehicle should start slowing as a
+        // pedestrian steps off the curb, not only once they're already in
+        // the road.
+        if (ped->getNavState() == PedestrianNavState::ApproachingCrosswalk
+            || ped->getNavState() == PedestrianNavState::Crossing) {
+            int idx = ped->getTargetCrosswalkIndex();
+            if (idx >= 0 && static_cast<std::size_t>(idx) < occupied.size())
+                occupied[static_cast<std::size_t>(idx)] = true;
+        }
+
+        // Also check raw position against every crosswalk polygon, so a
+        // pedestrian who wandered onto a crosswalk-covered road cell
+        // without formally engaging the approach/cross state machine (see
+        // Pedestrian::updateWandering's "legal passthrough" case) still
+        // counts as occupying it.
+        sf::Vector2f pos = ped->getPosition();
+        for (std::size_t i = 0; i < crosswalks.size(); ++i) {
+            if (!occupied[i] && crosswalks[i].bounds.contains(pos))
+                occupied[i] = true;
+        }
+    }
+    return occupied;
+}
+
 // Helpers
 sf::Vector2f PedestrianManager::generateValidPosition(const std::vector<std::vector<sf::Vector2f>>& blockedPolygons, int mapWidth, int mapHeight, int maxAttempts) {
     for (int attempt = 0; attempt < maxAttempts; ++attempt) {

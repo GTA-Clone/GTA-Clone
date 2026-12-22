@@ -454,8 +454,23 @@ void GameManager::update(float dt) {
     if (!m_isAwaitingTaskStart) {
         m_gameTime += sf::seconds(dt * GAME_TIME_SCALE);
 
-        if (carManager)
-            carManager->update(dt, blockedPolygons, gameView);
+        if (carManager) {
+            // Phase 2 (vehicle crosswalk yielding): occupancy reflects
+            // pedestrian positions/states as of the end of the previous
+            // frame (pedestrianManager->update() for *this* frame hasn't
+            // run yet below) - acceptable staleness for a reactive yield
+            // check at pedestrian walking speeds, and avoids reordering
+            // carManager/pedestrianManager relative to policeManager's
+            // update in between, which already existed before Phase 2.
+            if (pedestrianManager) {
+                std::vector<bool> crosswalkOccupied = pedestrianManager->getCrosswalkOccupancy(crosswalks);
+                carManager->update(dt, blockedPolygons, gameView,
+                    RoadNetworkContext{ roads, crosswalks, roadQueryTree }, crosswalkOccupied);
+            }
+            else {
+                carManager->update(dt, blockedPolygons, gameView);
+            }
+        }
 
         if (policeManager) {
             for (const auto& p : policeManager->getPoliceOfficers()) {
@@ -964,6 +979,35 @@ void GameManager::renderIntersectionDebugOverlay(sf::RenderTarget& target) {
                 sf::Text text(label, *font, 12);
                 text.setPosition(pos.x + 8.f, pos.y - 14.f);
                 text.setFillColor(color);
+                text.setOutlineColor(sf::Color::Black);
+                text.setOutlineThickness(1.f);
+                target.draw(text);
+            }
+        }
+    }
+
+    // Phase 2: vehicles currently yielding for an occupied crosswalk. Only
+    // yielding vehicles are marked, for the same clutter reason as
+    // pedestrians above - most vehicles most of the time are just driving.
+    if (carManager) {
+        const sf::Color yieldColor(255, 60, 60, 230); // red: stopped for a crosswalk
+        for (const auto* vehicle : carManager->getVehicles()) {
+            if (!vehicle->isActive() || !vehicle->isYieldingForCrosswalk())
+                continue;
+
+            sf::Vector2f pos = vehicle->getPosition();
+            sf::CircleShape marker(10.f);
+            marker.setOrigin(10.f, 10.f);
+            marker.setPosition(pos);
+            marker.setFillColor(sf::Color::Transparent);
+            marker.setOutlineColor(yieldColor);
+            marker.setOutlineThickness(2.f);
+            target.draw(marker);
+
+            if (font) {
+                sf::Text text("Yielding", *font, 12);
+                text.setPosition(pos.x + 12.f, pos.y - 16.f);
+                text.setFillColor(yieldColor);
                 text.setOutlineColor(sf::Color::Black);
                 text.setOutlineThickness(1.f);
                 target.draw(text);

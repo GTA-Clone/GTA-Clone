@@ -58,6 +58,13 @@ public:
     PedestrianNavState getNavState() const { return navState; }
     bool hasUsedCrosswalk() const { return hasUsedCrosswalkEver; }
 
+    // Phase 2 (vehicle crosswalk yielding): which crosswalk this pedestrian
+    // is approaching or crossing, valid only alongside those nav states.
+    // Lets CarManager determine not just "is a pedestrian on this
+    // crosswalk's polygon" but "is one about to step onto it", so vehicles
+    // start slowing before a pedestrian is already in the road.
+    int getTargetCrosswalkIndex() const { return targetCrosswalkIndex; }
+
     // Test-only hook: forces the current wander direction instead of the
     // usual randomized one, so automated tests can deterministically drive
     // a pedestrian toward a specific crosswalk instead of waiting on

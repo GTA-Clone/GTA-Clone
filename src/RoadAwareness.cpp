@@ -105,6 +105,49 @@ sf::Vector2f farExitPoint(std::size_t crosswalkIndex, const RoadNetworkContext& 
     return (distanceSquared(from, a) <= distanceSquared(from, b)) ? b : a;
 }
 
+int findOccupiedCrosswalkAhead(const sf::Vector2f& from, const sf::Vector2f& dir, std::size_t roadIndex,
+    const RoadNetworkContext& ctx, const std::vector<bool>& occupied, float lookahead, float& outDistance)
+{
+    int best = -1;
+    float bestDist = lookahead;
+    const sf::FloatRect& queriedRoadBounds = (roadIndex < ctx.roads.size())
+        ? ctx.roads[roadIndex].bounds : sf::FloatRect();
+
+    for (std::size_t i = 0; i < ctx.crosswalks.size() && i < occupied.size(); ++i) {
+        if (!occupied[i])
+            continue;
+
+        const Crosswalk& cw = ctx.crosswalks[i];
+        bool ownsRoad = cw.roadIndex == roadIndex;
+        bool overlapsRoad = cw.bounds.intersects(queriedRoadBounds);
+        if (!ownsRoad && !overlapsRoad)
+            continue;
+
+        sf::Vector2f center(cw.bounds.left + cw.bounds.width / 2.f, cw.bounds.top + cw.bounds.height / 2.f);
+        sf::Vector2f toCenter = center - from;
+        float alongDist = toCenter.x * dir.x + toCenter.y * dir.y; // projection onto travel direction
+        if (alongDist <= 0.f)
+            continue; // behind the vehicle, or already overlapping its own position - not something to brake for
+
+        // Approximate the crosswalk's half-extent along the travel axis, so
+        // 'outDistance' reflects distance-to-near-edge rather than
+        // distance-to-center - a vehicle should start braking as it nears
+        // the crosswalk's edge, not have a hundred-pixel-wide crosswalk's
+        // center arbitrarily eat into its stopping distance.
+        float halfExtentAlongDir = (std::abs(dir.x) > std::abs(dir.y))
+            ? cw.bounds.width / 2.f : cw.bounds.height / 2.f;
+        float distToNearEdge = std::max(0.f, alongDist - halfExtentAlongDir);
+
+        if (distToNearEdge <= bestDist) {
+            bestDist = distToNearEdge;
+            best = static_cast<int>(i);
+        }
+    }
+
+    outDistance = bestDist;
+    return best;
+}
+
 sf::Vector2f directionOutOfRoad(const sf::Vector2f& point, std::size_t roadIndex, const RoadNetworkContext& ctx) {
     const sf::FloatRect& b = ctx.roads[roadIndex].bounds;
     float distLeft = point.x - b.left;
