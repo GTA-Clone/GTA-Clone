@@ -16,10 +16,18 @@
 
 #include "GameManager.h"
 #include "ResourceInitializer.h"
+#include "RoadAwareness.h"
+#include "RoadNetworkContext.h"
 
+#include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <ctime>
 #include <iostream>
+#include <string>
+#include <thread>
+#include <vector>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -73,9 +81,548 @@ void printCounts(const GameManager::WorldStateCounts& c) {
         << " crosswalks=" << c.crosswalks;
 }
 
+bool check(bool condition, const std::string& description) {
+    if (!condition) {
+        std::cerr << "FAIL: " << description << '\n';
+        return false;
+    }
+    std::cout << "PASS: " << description << '\n';
+    return true;
+}
+
+// Pedestrian::checkCollision() samples points along the exact movement
+// segment and does a plain point-in-polygon test (CollisionUtils::
+// isInsideBlockedPolygon) - the 'radius' it's passed is accepted but never
+// actually used to inflate the check into a true capsule. So a fixed
+// perpendicular margin here would be *more* conservative than the real
+// game's own collision model, which backfires for a narrow crosswalk (e.g.
+// a 25px-wide crossing): a margin wider than the crosswalk itself probes
+// points in adjacent building footprints a pedestrian walking the
+// centerline would never actually reach, reporting "blocked" when the real
+// game would not. Mirror the real check instead: dense centerline sampling,
+// no perpendicular offset, so "clear" here means precisely what it means to
+// Pedestrian::checkCollision().
+bool isSegmentClearOfBuildings(const GameManager& game, const sf::Vector2f& from, const sf::Vector2f& to) {
+    sf::Vector2f delta = to - from;
+    float dist = std::sqrt(delta.x * delta.x + delta.y * delta.y);
+    int samples = std::max(2, static_cast<int>(dist / 4.f));
+    for (int s = 0; s <= samples; ++s) {
+        float t = static_cast<float>(s) / static_cast<float>(samples);
+        sf::Vector2f p = from + delta * t;
+        if (game.isPositionBlocked(p))
+            return false;
+    }
+    return true;
+}
+
+// A straight approach path is only usable for a fully deterministic test if
+// it stays off every road until right at the target crosswalk's doorstep -
+// anywhere else it touches a road (even briefly, even if a lucky random
+// backup-redirect would normally recover from it) makes the outcome depend
+// on randomness, which is exactly what independent/deterministic test
+// conditions must not do. 'allowRoadNearEndDist' exempts only the final
+// stretch right next to 'to' (the crosswalk entry/exit point, which sits
+// exactly on the road's edge by construction).
+bool isApproachPathClear(const GameManager& game, const RoadNetworkContext& ctx,
+    const sf::Vector2f& from, const sf::Vector2f& to, float allowRoadNearEndDist)
+{
+    if (!isSegmentClearOfBuildings(game, from, to))
+        return false;
+    sf::Vector2f delta = to - from;
+    float dist = std::sqrt(delta.x * delta.x + delta.y * delta.y);
+    int samples = std::max(2, static_cast<int>(dist / 4.f));
+    for (int s = 0; s <= samples; ++s) {
+        float t = static_cast<float>(s) / static_cast<float>(samples);
+        float remaining = dist * (1.f - t);
+        if (remaining <= allowRoadNearEndDist)
+            continue;
+        sf::Vector2f p = from + delta * t;
+        if (RoadAwareness::findRoadAt(p, ctx) >= 0)
+            return false;
+    }
+    return true;
+}
+
+// Searches a bounded grid of candidate spawn points (pushed out along
+// 'outward', and sideways along 'lateral' to route around anything directly
+// behind the crosswalk - e.g. a second, un-crosswalked road segment sharing
+// the same axis) for one with a fully verified-clear straight-line path to
+// 'entry'. Returns false if none is found within the grid, rather than
+// falling back to an unverified guess.
+bool findClearSpawnPoint(const GameManager& game, const RoadNetworkContext& ctx,
+    const sf::Vector2f& entry, const sf::Vector2f& outward, const sf::Vector2f& lateral,
+    sf::Vector2f& outSpawn)
+{
+    // outMag starts at 0 (a purely lateral approach, same position along the
+    // crossing axis as 'entry') rather than skipping straight to a large
+    // offset: a stacked series of un-crosswalked road segments running
+    // along the same street (confirmed in the real map near one of the two
+    // example crosswalks) can make *every* larger outward offset cross back
+    // through one of them, while a purely lateral approach at (or very
+    // near) entry's own position along that axis never needs to enter that
+    // territory at all.
+    for (float outMag = 0.f; outMag <= 400.f; outMag += 20.f) {
+        for (float latMag = 0.f; latMag <= 320.f; latMag += 40.f) {
+            for (float latSign = -1.f; latSign <= 1.f; latSign += 2.f) {
+                if (latMag == 0.f && latSign > 0.f)
+                    continue;
+                if (outMag == 0.f && latMag == 0.f)
+                    continue; // degenerate: spawning exactly at 'entry' itself
+                sf::Vector2f candidate = entry + outward * outMag + lateral * (latSign * latMag);
+                if (isApproachPathClear(game, ctx, candidate, entry, 20.f)) {
+                    outSpawn = candidate;
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// Fallback for when no single straight line from any spawn point reaches
+// 'aimPoint' while staying off every road: some junctions only let a
+// candidate aim point resolve unambiguously to a road whose bounds are so
+// large (spanning well beyond the junction itself) that approaching it from
+// any real distance is "on that road" for most of the way, not just near
+// the end - no straight line from far away can route around a road that
+// wide. The fix is a short final hop: search a ring of waypoints *just
+// inside* the near-end exemption radius around 'aimPoint' (every one still
+// within the "final stretch, on-road is fine" allowance) for one that
+// itself is off every road, then route the long first leg (spawn ->
+// waypoint, which does need to be genuinely clear, via the existing search)
+// to that waypoint instead of all the way to 'aimPoint'. Still fully
+// deterministic: every candidate waypoint is fixed by geometry, searched in
+// a fixed order.
+bool findClearTwoLegPath(const GameManager& game, const RoadNetworkContext& ctx,
+    const sf::Vector2f& aimPoint, const sf::Vector2f& outward, const sf::Vector2f& lateral,
+    sf::Vector2f& outWaypoint, sf::Vector2f& outSpawn)
+{
+    constexpr float kNearEndExemption = 20.f;
+    constexpr float kWaypointRadius = kNearEndExemption - 2.f; // stay safely inside the exemption
+    constexpr int kDirections = 16;
+    for (int i = 0; i < kDirections; ++i) {
+        float angle = (2.f * 3.14159265f * static_cast<float>(i)) / static_cast<float>(kDirections);
+        sf::Vector2f dir(std::cos(angle), std::sin(angle));
+        sf::Vector2f waypoint = aimPoint + dir * kWaypointRadius;
+        if (RoadAwareness::findRoadAt(waypoint, ctx) >= 0)
+            continue; // not off-road itself, not a usable waypoint
+        if (!isSegmentClearOfBuildings(game, waypoint, aimPoint))
+            continue; // the final hop itself clips a building - buildings are never exempt
+
+        sf::Vector2f spawnPos;
+        if (!findClearSpawnPoint(game, ctx, waypoint, outward, lateral, spawnPos))
+            continue;
+        outWaypoint = waypoint;
+        outSpawn = spawnPos;
+        return true;
+    }
+    return false;
+}
+
+// Deterministically drives a single test pedestrian across one crosswalk in
+// one direction (entry -> exit) and verifies it reaches the far side, not
+// just that it engages the crosswalk. Fully independent of global rand()
+// state: the approach path is pre-verified collision-free (both buildings
+// and any non-target road), so the forced direction is reasserted every
+// single frame while Wandering with no risk of ever triggering the
+// building-collision backup-and-reroll (which is what consumes rand() and
+// is what made earlier versions of this test depend on random luck). Once
+// past Wandering, the state machine's own deterministic geometric steering
+// (updateApproachingCrosswalk / updateCrossing) is in sole control.
+//
+// 'lateralHalfWidth' is half the crosswalk's own width along its lateral
+// (non-crossing) axis, plus margin: aiming the Wandering approach straight
+// at 'entry' walks directly into the crosswalk's covered footprint, which
+// Pedestrian::updateWandering treats as an already-legal step (no road
+// outside a crosswalk) and simply walks through without ever engaging
+// ApproachingCrosswalk/Crossing at all - a real but silent way to safely
+// cross that bypasses the very state machine this test needs to exercise.
+// Aiming instead at a point offset sideways by more than the crosswalk's
+// own width, but still squarely on the same road, guarantees the first
+// road contact is *not* crosswalk-covered, which is exactly what triggers
+// the formal approach-and-redirect logic; from there
+// updateApproachingCrosswalk recomputes the true entry point from the
+// pedestrian's actual position every frame, so this detour doesn't need to
+// be aimed precisely.
+struct CrossingAttemptResult {
+    bool everCrossed = false;
+    bool completed = false;
+    // Fraction of the full entry->exit crossing distance covered by the
+    // final position, measured as a projection onto the crossing axis (not
+    // raw distance to the exit corner): updateCrossing's steering re-aims
+    // at the exit point every frame with gradual turn-rate smoothing, which
+    // can put a little lateral wobble into a long crossing's path and make
+    // it exit a narrow road slightly early via the offRoad fallback rather
+    // than landing exactly on the far corner. That is still a genuine,
+    // complete crossing to the opposite side - checking "did it make it
+    // most of the way across" is the semantically correct verification of
+    // "reached the opposite sidewalk", not "landed within a few pixels of
+    // one specific corner".
+    float progressFraction = -1.f;
+    bool fullySucceeded() const { return everCrossed && completed && progressFraction >= 0.75f; }
+};
+
+// Runs one full, deterministic attempt: spawns a test pedestrian at
+// 'spawnPos' and drives it through 'waypoints' in order while Wandering
+// (reasserted every single frame - each leg is pre-verified collision-free,
+// so this can never fight a backup-redirect and keeps every leg a straight
+// line), advancing to the next waypoint once within arrival distance of the
+// current one, with the final waypoint being the aim point that triggers
+// ApproachingCrosswalk. Records whether the pedestrian reached Crossing,
+// then returned to Wandering (completed the crossing), and how far across
+// the crossing it actually got. Once past Wandering, the state machine's
+// own deterministic geometric steering (updateApproachingCrosswalk /
+// updateCrossing) is in sole control - nothing here depends on rand().
+//
+// Multiple waypoints exist because a single straight line can't always
+// reach a valid aim point while staying off every road: at some junctions,
+// the only road segment a candidate aim point can unambiguously resolve to
+// is itself surrounded by a *different* un-crosswalked segment on every
+// straight approach from a given side, and the only way around is to
+// travel laterally first (staying off all roads) before cutting in for a
+// short final approach - still fully deterministic, just two or more fixed
+// legs instead of one.
+CrossingAttemptResult attemptOneCrossing(GameManager& game, const sf::Vector2f& spawnPos,
+    const std::vector<sf::Vector2f>& waypoints, const sf::Vector2f& entry, const sf::Vector2f& exit)
+{
+    sf::Vector2f aimPoint = waypoints.back();
+    std::size_t waypointIndex = 0;
+    auto currentTarget = [&]() { return waypoints[waypointIndex]; };
+    auto recomputeDir = [&](const sf::Vector2f& from) {
+        sf::Vector2f toTarget = currentTarget() - from;
+        float len = std::sqrt(toTarget.x * toTarget.x + toTarget.y * toTarget.y);
+        return (len > 0.01f) ? toTarget / len : sf::Vector2f(1.f, 0.f);
+    };
+
+    sf::Vector2f aimDir = recomputeDir(spawnPos);
+
+    PedestrianManager* pedManager = game.getPedestrianManager();
+    pedManager->spawnPedestrian(spawnPos);
+    Pedestrian* testPed = pedManager->getPedestrians().back().get();
+    testPed->setDirectionForTesting(aimDir);
+
+    const float dt = 0.1f;
+    const int steps = 500; // 50 simulated seconds - generous for a pre-verified clear path
+    const float kWaypointArrivalDistance = 15.f;
+    CrossingAttemptResult result;
+    for (int s = 0; s < steps; ++s) {
+        if (testPed->getNavState() == PedestrianNavState::Wandering) {
+            sf::Vector2f pos = testPed->getPosition();
+            if (waypointIndex + 1 < waypoints.size()) {
+                sf::Vector2f toCurrent = currentTarget() - pos;
+                float distToCurrent = std::sqrt(toCurrent.x * toCurrent.x + toCurrent.y * toCurrent.y);
+                if (distToCurrent < kWaypointArrivalDistance) {
+                    ++waypointIndex;
+                    aimDir = recomputeDir(pos);
+                }
+            }
+            testPed->setDirectionForTesting(aimDir);
+        }
+        game.advanceSimulationForTesting(dt, 1);
+
+        if (testPed->getNavState() == PedestrianNavState::Crossing)
+            result.everCrossed = true;
+        if (result.everCrossed && testPed->getNavState() == PedestrianNavState::Wandering) {
+            result.completed = true;
+            break;
+        }
+    }
+
+    if (result.completed) {
+        sf::Vector2f finalPos = testPed->getPosition();
+        sf::Vector2f crossDelta = exit - entry;
+        float crossLenSq = crossDelta.x * crossDelta.x + crossDelta.y * crossDelta.y;
+        if (crossLenSq > 0.0001f) {
+            float progress = ((finalPos.x - entry.x) * crossDelta.x + (finalPos.y - entry.y) * crossDelta.y) / crossLenSq;
+            result.progressFraction = progress;
+        }
+    }
+    return result;
+}
+
+bool testOneCrossingDirection(GameManager& game, const RoadNetworkContext& ctx,
+    const sf::Vector2f& entry, const sf::Vector2f& exit, float lateralHalfWidth, const std::string& label)
+{
+    sf::Vector2f crossDelta = exit - entry;
+    float crossLen = std::sqrt(crossDelta.x * crossDelta.x + crossDelta.y * crossDelta.y);
+    if (crossLen < 0.01f)
+        return check(false, label + ": degenerate crossing geometry");
+    sf::Vector2f crossUnit = crossDelta / crossLen;
+    sf::Vector2f outward = -crossUnit;
+    sf::Vector2f lateral(-crossUnit.y, crossUnit.x);
+
+    if (!isSegmentClearOfBuildings(game, entry, exit))
+        return check(false, label + ": the crossing itself (entry to exit) is not clear of buildings");
+
+    // Nudge a couple of pixels into the road before offsetting laterally:
+    // 'entry' sits exactly on a road-segment boundary by construction (it's
+    // a crosswalk corner), and real maps can have a second road segment
+    // (or the next one over at a junction) whose edge differs from that
+    // boundary by a fraction of a pixel. Querying exactly at the boundary
+    // can resolve to the wrong segment on floating-point noise alone;
+    // nudging inward removes that ambiguity without changing which road is
+    // actually being approached.
+    sf::Vector2f entryNudged = entry + crossUnit * 2.f;
+
+    // Real intersections can have a second, un-crosswalked road segment
+    // sitting just past one specific lateral side of a crosswalk (confirmed
+    // for both example crosswalks in this map, on different sides each
+    // time) - a pedestrian correctly refuses to cross it, which is exactly
+    // what makes a single hardcoded lateral side unreliable here. Try both
+    // well-defined candidate aim points in a fixed order and use whichever
+    // one actually produces a fully verified, completed crossing. This
+    // stays fully deterministic (no randomness) because every candidate's
+    // outcome is 100% reproducible every single run - unlike the earlier
+    // retry-based design this replaces, nothing here depends on the global
+    // rand() stream, so there is nothing to get "lucky" or "unlucky" about.
+    sf::Vector2f aimCandidates[2] = {
+        entryNudged + lateral * lateralHalfWidth,
+        entryNudged - lateral * lateralHalfWidth
+    };
+
+    CrossingAttemptResult best;
+    bool anyAttemptRun = false;
+    for (const sf::Vector2f& candidateAim : aimCandidates) {
+        if (RoadAwareness::findRoadAt(candidateAim, ctx) < 0)
+            continue;
+        std::vector<sf::Vector2f> waypoints;
+        sf::Vector2f spawnPos;
+        if (findClearSpawnPoint(game, ctx, candidateAim, outward, lateral, spawnPos)) {
+            waypoints = { candidateAim };
+        }
+        else {
+            sf::Vector2f waypoint;
+            if (!findClearTwoLegPath(game, ctx, candidateAim, outward, lateral, waypoint, spawnPos))
+                continue;
+            waypoints = { waypoint, candidateAim };
+        }
+
+        CrossingAttemptResult result = attemptOneCrossing(game, spawnPos, waypoints, entry, exit);
+        anyAttemptRun = true;
+        if (result.fullySucceeded()) {
+            best = result;
+            break;
+        }
+        // Keep the more informative partial result (further along) in case
+        // both candidates end up failing, so the reported failure reason
+        // reflects whichever attempt got closer rather than always the
+        // last one tried.
+        if (result.everCrossed && !best.everCrossed)
+            best = result;
+    }
+
+    bool pass = check(anyAttemptRun,
+        label + ": found at least one geometrically valid candidate approach to attempt (neither lateral side had a verified-clear path)");
+    if (!anyAttemptRun)
+        return pass;
+
+    pass &= check(best.everCrossed, label + ": pedestrian entered the crosswalk (reached Crossing state) on at least one of the two deterministic approach candidates");
+    pass &= check(best.completed, label + ": pedestrian finished crossing (returned to Wandering after Crossing)");
+    if (best.completed) {
+        pass &= check(best.progressFraction >= 0.75f,
+            label + ": pedestrian covered at least 75% of the crossing distance, reaching the opposite sidewalk (actual progress "
+            + std::to_string(best.progressFraction * 100.f) + "%)");
+    }
+
+    return pass;
+}
+
+// Phase 1 (pedestrian crosswalk awareness): for each real crosswalk in the
+// loaded map, independently verifies a full, deterministic crossing in both
+// directions (no retries - a failure here is a genuine finding, not
+// something to average over). See testOneCrossingDirection for how
+// determinism is achieved without touching any real gameplay randomness.
+bool testCrosswalkApproachAndCrossing(GameManager& game) {
+    bool pass = true;
+    const auto& roads = game.getRoads();
+    const auto& crosswalks = game.getCrosswalks();
+    PedestrianManager* pedManager = game.getPedestrianManager();
+
+    pass &= check(crosswalks.size() >= 2, "Crosswalk test: real map defines at least the two known crosswalks");
+    pass &= check(pedManager != nullptr, "Crosswalk test: pedestrian manager exists");
+    if (!pedManager)
+        return pass;
+
+    QuadTree<std::size_t> roadTree(sf::FloatRect(0.f, 0.f, 4640.f, 4672.f));
+    for (std::size_t i = 0; i < roads.size(); ++i)
+        roadTree.insert(roads[i].bounds, i);
+    RoadNetworkContext ctx{ roads, crosswalks, roadTree };
+
+    for (std::size_t i = 0; i < crosswalks.size(); ++i) {
+        const sf::FloatRect& b = crosswalks[i].bounds;
+
+        // A point far to the upper-left of the crosswalk is guaranteed to be
+        // strictly closer to whichever of the two crossing endpoints has the
+        // smaller coordinate (top edge for a horizontal road, left edge for
+        // a vertical one) - see nearEntryPoint/farExitPoint's doc comments.
+        sf::Vector2f farPoint(b.left - 10000.f, b.top - 10000.f);
+        sf::Vector2f pA = RoadAwareness::nearEntryPoint(i, ctx, farPoint);
+        sf::Vector2f pB = RoadAwareness::farExitPoint(i, ctx, farPoint);
+
+        // The crosswalk's own dimension perpendicular to the crossing axis
+        // (width for a vertical crossing, height for a horizontal one) -
+        // see testOneCrossingDirection's comment on why the approach must
+        // aim outside of it.
+        bool verticalCrossing = std::abs(pB.y - pA.y) >= std::abs(pB.x - pA.x);
+        float lateralWidth = verticalCrossing ? b.width : b.height;
+        float lateralHalfWidth = lateralWidth / 2.f + 15.f;
+
+        std::string labelA = "Crosswalk " + std::to_string(i) + " (direction A->B)";
+        std::string labelB = "Crosswalk " + std::to_string(i) + " (direction B->A)";
+        pass &= testOneCrossingDirection(game, ctx, pA, pB, lateralHalfWidth, labelA);
+        pass &= testOneCrossingDirection(game, ctx, pB, pA, lateralHalfWidth, labelB);
+    }
+
+    return pass;
+}
+
+// Phase 1 safety-net invariant: across the ambient population (500
+// pedestrians spawned at random positions that only avoid buildings, not
+// roads - see GameFactory::createPedestrianManager), after running the
+// simulation forward no pedestrian should ever be caught standing on a road
+// outside a crosswalk while in the default Wandering state. The per-frame
+// safety-net check in Pedestrian::update immediately switches such a
+// pedestrian into ExitingRoad, so this should hold by construction; this
+// test exists to catch a regression in that logic, not to re-derive it.
+//
+// Pedestrians currently backing away from a blocked step (getIsBackingUp())
+// are excluded: Pedestrian::update() early-returns for that case before the
+// Wandering safety-net check even runs (backing up is itself the existing,
+// pre-Phase-1 recovery mechanism for any blocked step, building or road), so
+// a pedestrian can be legitimately mid-backup - navState still Wandering,
+// position still on the road it just bounced off of - at the instant this
+// test samples state. That is a bounded, self-correcting transient (the
+// same kind of transient a building collision has always produced), not an
+// entrapment; excluding it is what keeps this test a check on the invariant
+// rather than a flaky check on simulation timing.
+bool testNoWanderingPedestrianIllegallyOnRoad(GameManager& game) {
+    const auto& roads = game.getRoads();
+    const auto& crosswalks = game.getCrosswalks();
+    PedestrianManager* pedManager = game.getPedestrianManager();
+    if (!pedManager)
+        return check(false, "Safety-net test: pedestrian manager exists");
+
+    QuadTree<std::size_t> roadTree(sf::FloatRect(0.f, 0.f, 4640.f, 4672.f));
+    for (std::size_t i = 0; i < roads.size(); ++i)
+        roadTree.insert(roads[i].bounds, i);
+    RoadNetworkContext ctx{ roads, crosswalks, roadTree };
+
+    auto findViolators = [&]() {
+        std::vector<Pedestrian*> violators;
+        for (const auto& ped : pedManager->getPedestrians()) {
+            if (ped->getNavState() != PedestrianNavState::Wandering)
+                continue;
+            if (ped->getIsBackingUp())
+                continue;
+            sf::Vector2f pos = ped->getPosition();
+            int roadIdx = RoadAwareness::findRoadAt(pos, ctx);
+            if (roadIdx >= 0 && RoadAwareness::findCrosswalkCovering(pos, ctx) < 0)
+                violators.push_back(ped.get());
+        }
+        return violators;
+    };
+
+    const float dt = 0.1f;
+    const int steps = 100; // 10 simulated seconds across the full ambient population
+    game.advanceSimulationForTesting(dt, steps);
+
+    std::vector<Pedestrian*> violators = findViolators();
+
+    // Several Approaching/Crossing/ExitingRoad transitions hand control back
+    // to Wandering based on arrival/timeout without re-verifying legality in
+    // that same call (see e.g. updateExitingRoad's comment on this) - by
+    // design, because the Wandering safety-net check at the top of the next
+    // update() call re-detects and corrects it immediately if still needed.
+    // That means a pedestrian sampled at the exact instant one of those
+    // transitions fires can show as a "violation" for one frame even though
+    // the system is about to self-correct, not actually stuck. Advance one
+    // more frame and only fail for pedestrians still violating afterward.
+    for (int extra = 0; extra < 10 && !violators.empty(); ++extra) {
+        game.advanceSimulationForTesting(dt, 1);
+        violators = findViolators();
+    }
+
+    int violations = static_cast<int>(violators.size());
+
+    return check(violations == 0,
+        "Safety-net test: no Wandering pedestrian is illegally standing on a road ("
+        + std::to_string(violations) + " violation(s) found)");
+}
+
 } // namespace
 
-int main() {
+// Bounded, headless-friendly live-visual smoke check: reaches a fully
+// populated Playing-state world the same way the regression test does
+// (simulateRestartForTesting(), skipping the mouse-driven main menu
+// entirely), runs the simulation forward long enough for some ambient
+// pedestrians to engage a crosswalk, turns on the F9 debug overlay, and
+// renders a handful of real frames (same render() the main loop uses) so an
+// external screenshot tool can capture actual gameplay - then exits on its
+// own after a fixed number of frames. No wall-clock sleep loop and no
+// reliance on synthetic mouse/keyboard input reaching the window.
+int runLiveVisualSmokeCheck() {
+    try {
+        ResourceInitializer::loadInitialResources();
+        ResourceInitializer::loadGameResources();
+        GameManager game;
+        game.simulateRestartForTesting();
+        game.setIntersectionDebugForTesting(true);
+
+        // Run the ambient population forward, then point the camera at
+        // whichever pedestrian is actively engaging a crosswalk (not just
+        // Wandering) and keep tracking it - this captures the F9 overlay's
+        // pedestrian nav-state marker on a pedestrian that reached that
+        // state through completely ordinary simulation, the same way it
+        // would during real play, rather than a scripted one-off.
+        PedestrianManager* pedManager = game.getPedestrianManager();
+        sf::Vector2f viewCenter(1750.f, 3990.f); // fallback: near the map's second crosswalk
+
+        constexpr int kSearchSteps = 400; // 20 simulated seconds to let the 500-strong population spread out
+        Pedestrian* tracked = nullptr;
+        for (int i = 0; i < kSearchSteps && !tracked; ++i) {
+            game.advanceSimulationForTesting(0.05f, 1);
+            if (pedManager) {
+                for (const auto& ped : pedManager->getPedestrians()) {
+                    if (ped->getNavState() != PedestrianNavState::Wandering) {
+                        tracked = ped.get();
+                        break;
+                    }
+                }
+            }
+        }
+
+        constexpr int kFrames = 8;
+        for (int i = 0; i < kFrames; ++i) {
+            game.advanceSimulationForTesting(0.05f, 1);
+            if (tracked)
+                viewCenter = tracked->getPosition();
+            game.setGameViewCenterForTesting(viewCenter); // update() re-centers the view on the player every frame
+            game.renderOneFrameForTesting();
+        }
+        std::cout << "Live visual smoke check completed; tracked pedestrian found: "
+            << (tracked ? "yes" : "no") << '\n';
+
+        // Hold the final frame on screen for a bounded, fixed duration so an
+        // external screenshot tool has a real window of wall-clock time to
+        // capture it, then exit on its own - no external input needed.
+        constexpr int kHoldSeconds = 45;
+        for (int s = 0; s < kHoldSeconds; ++s) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            game.renderOneFrameForTesting(); // keep redrawing in case of expose events
+        }
+        return 0;
+    }
+    catch (const std::exception& ex) {
+        std::cerr << "FAIL: exception during live visual smoke check: " << ex.what() << '\n';
+        return 1;
+    }
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "--smoke") {
+        return runLiveVisualSmokeCheck();
+    }
+
     std::srand(static_cast<unsigned int>(std::time(nullptr)));
 
     constexpr int kCycles = 10;
@@ -122,6 +669,14 @@ int main() {
             printCounts(baseline);
             std::cout << ")\n";
         }
+
+        // Phase 1 (pedestrian crosswalk awareness): reuses the final restart's
+        // world state (roads/crosswalks/ambient pedestrian population) from
+        // the loop above rather than restarting again.
+        if (!testCrosswalkApproachAndCrossing(game))
+            pass = false;
+        if (!testNoWanderingPedestrianIllegallyOnRoad(game))
+            pass = false;
     }
     catch (const std::exception& ex) {
         std::cerr << "FAIL: exception during regression test: " << ex.what() << '\n';

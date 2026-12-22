@@ -1,0 +1,185 @@
+// Unit tests for RoadAwareness - pure geometry/logic, no SFML window or
+// GameManager required. Covers the queries Pedestrian's Phase 1 navigation
+// state machine depends on: locating a point on a road, locating a point on
+// a crosswalk, finding a nearby legal crossing for a specific road, picking
+// a crosswalk's near/far crossing endpoints relative to a caller position,
+// and picking the nearest edge to leave a road from.
+
+#include "RoadAwareness.h"
+#include "RoadNetworkContext.h"
+#include <cmath>
+#include <iostream>
+#include <string>
+
+namespace {
+
+int g_failures = 0;
+
+void check(bool condition, const std::string& description) {
+    if (!condition) {
+        std::cerr << "FAIL: " << description << '\n';
+        ++g_failures;
+    }
+    else {
+        std::cout << "PASS: " << description << '\n';
+    }
+}
+
+RoadSegment makeRoad(float x, float y, float w, float h, const std::string& dir) {
+    RoadSegment r;
+    r.bounds = sf::FloatRect(x, y, w, h);
+    r.direction = dir;
+    r.lanes = 2;
+    r.is2D = true;
+    return r;
+}
+
+QuadTree<std::size_t> buildTree(const std::vector<RoadSegment>& roads) {
+    QuadTree<std::size_t> tree(sf::FloatRect(0.f, 0.f, 4640.f, 4672.f));
+    for (std::size_t i = 0; i < roads.size(); ++i)
+        tree.insert(roads[i].bounds, i);
+    return tree;
+}
+
+} // namespace
+
+int main() {
+    // --- Case 1: findRoadAt ---
+    {
+        std::vector<RoadSegment> roads = {
+            makeRoad(0.f, 90.f, 300.f, 20.f, "right"), // horizontal, y in [90,110]
+        };
+        std::vector<Crosswalk> crosswalks;
+        QuadTree<std::size_t> tree = buildTree(roads);
+        RoadNetworkContext ctx{ roads, crosswalks, tree };
+
+        check(RoadAwareness::findRoadAt({ 50.f, 100.f }, ctx) == 0, "Case 1: point on the road is found");
+        check(RoadAwareness::findRoadAt({ 50.f, 500.f }, ctx) == -1, "Case 1: point off any road is not found");
+    }
+
+    // --- Case 2: findCrosswalkCovering ---
+    {
+        std::vector<RoadSegment> roads = {
+            makeRoad(0.f, 90.f, 300.f, 20.f, "right"),
+        };
+        std::vector<Crosswalk> crosswalks = {
+            { sf::FloatRect(100.f, 90.f, 20.f, 20.f), 0, -1 },
+        };
+        QuadTree<std::size_t> tree = buildTree(roads);
+        RoadNetworkContext ctx{ roads, crosswalks, tree };
+
+        check(RoadAwareness::findCrosswalkCovering({ 105.f, 95.f }, ctx) == 0,
+            "Case 2: point inside the crosswalk rect is covered");
+        check(RoadAwareness::findCrosswalkCovering({ 5.f, 95.f }, ctx) == -1,
+            "Case 2: point on the road but outside the crosswalk rect is not covered");
+    }
+
+    // --- Case 3: findNearbyCrosswalkForRoad respects both road association and search radius ---
+    {
+        std::vector<RoadSegment> roads = {
+            makeRoad(0.f, 90.f, 600.f, 20.f, "right"),  // road 0
+            makeRoad(700.f, 0.f, 20.f, 300.f, "up"),    // road 1, unrelated
+        };
+        std::vector<Crosswalk> crosswalks = {
+            { sf::FloatRect(100.f, 90.f, 20.f, 20.f), 0, -1 }, // on road 0, near x=50
+            { sf::FloatRect(500.f, 90.f, 20.f, 20.f), 0, -1 }, // on road 0, far from x=50
+            { sf::FloatRect(710.f, 90.f, 20.f, 20.f), 1, -1 }, // on road 1, would be nearest by distance alone
+        };
+        QuadTree<std::size_t> tree = buildTree(roads);
+        RoadNetworkContext ctx{ roads, crosswalks, tree };
+
+        int found = RoadAwareness::findNearbyCrosswalkForRoad({ 50.f, 100.f }, 0, ctx, 150.f);
+        check(found == 0, "Case 3: nearest in-radius crosswalk for the given road is chosen, ignoring other roads' crosswalks");
+
+        int tooFar = RoadAwareness::findNearbyCrosswalkForRoad({ 50.f, 100.f }, 0, ctx, 10.f);
+        check(tooFar == -1, "Case 3: no crosswalk returned when none are within the search radius");
+    }
+
+    // --- Case 3b (regression): a crosswalk at a junction must still be
+    // found for a road it physically overlaps but isn't "owned" by. A
+    // pedestrian stepping onto the other road at that same junction (before
+    // its approach lines up with the crosswalk's tagged road) must not read
+    // this as a dead end with no legal crossing nearby. ---
+    {
+        std::vector<RoadSegment> roads = {
+            makeRoad(335.f, 600.f, 98.f, 1600.f, "up"),    // road 0: wide vertical road through the junction
+            makeRoad(300.f, 1471.f, 90.f, 205.f, "right"), // road 1: the crosswalk's tagged ("owning") road
+        };
+        std::vector<Crosswalk> crosswalks = {
+            // Tagged to road 1, but its bounds also overlap road 0 - exactly
+            // the real map.tmj crosswalk at (335,1471) this models.
+            { sf::FloatRect(335.f, 1471.f, 30.f, 205.f), 1, -1 },
+        };
+        QuadTree<std::size_t> tree = buildTree(roads);
+        RoadNetworkContext ctx{ roads, crosswalks, tree };
+
+        int foundViaOwningRoad = RoadAwareness::findNearbyCrosswalkForRoad({ 350.f, 1500.f }, 1, ctx, 150.f);
+        check(foundViaOwningRoad == 0, "Case 3b: crosswalk found when queried via its own tagged road");
+
+        int foundViaOverlappingRoad = RoadAwareness::findNearbyCrosswalkForRoad({ 350.f, 1500.f }, 0, ctx, 150.f);
+        check(foundViaOverlappingRoad == 0,
+            "Case 3b: same crosswalk also found when queried via the other road at the junction it physically overlaps");
+    }
+
+    // --- Case 4: nearEntryPoint/farExitPoint for a horizontal (left/right) road ---
+    {
+        std::vector<RoadSegment> roads = {
+            makeRoad(0.f, 90.f, 300.f, 20.f, "right"), // horizontal road, y in [90,110]
+        };
+        std::vector<Crosswalk> crosswalks = {
+            { sf::FloatRect(100.f, 90.f, 20.f, 20.f), 0, -1 }, // crosses vertically: (110,90) <-> (110,110)
+        };
+        QuadTree<std::size_t> tree = buildTree(roads);
+        RoadNetworkContext ctx{ roads, crosswalks, tree };
+
+        sf::Vector2f fromAbove{ 110.f, 0.f };
+        sf::Vector2f entry = RoadAwareness::nearEntryPoint(0, ctx, fromAbove);
+        sf::Vector2f exit = RoadAwareness::farExitPoint(0, ctx, fromAbove);
+        check(entry.y < exit.y, "Case 4: approaching from above, the near entry point is the top edge of the crosswalk");
+        check(std::abs(entry.x - 110.f) < 0.01f && std::abs(exit.x - 110.f) < 0.01f,
+            "Case 4: both crossing endpoints line up with the crosswalk's horizontal center");
+    }
+
+    // --- Case 5: nearEntryPoint/farExitPoint for a vertical (up/down) road ---
+    {
+        std::vector<RoadSegment> roads = {
+            makeRoad(140.f, 0.f, 20.f, 300.f, "up"), // vertical road, x in [140,160]
+        };
+        std::vector<Crosswalk> crosswalks = {
+            { sf::FloatRect(140.f, 100.f, 20.f, 20.f), 0, -1 }, // crosses horizontally: (140,110) <-> (160,110)
+        };
+        QuadTree<std::size_t> tree = buildTree(roads);
+        RoadNetworkContext ctx{ roads, crosswalks, tree };
+
+        sf::Vector2f fromLeft{ 0.f, 110.f };
+        sf::Vector2f entry = RoadAwareness::nearEntryPoint(0, ctx, fromLeft);
+        sf::Vector2f exit = RoadAwareness::farExitPoint(0, ctx, fromLeft);
+        check(entry.x < exit.x, "Case 5: approaching from the left, the near entry point is the left edge of the crosswalk");
+        check(std::abs(entry.y - 110.f) < 0.01f && std::abs(exit.y - 110.f) < 0.01f,
+            "Case 5: both crossing endpoints line up with the crosswalk's vertical center");
+    }
+
+    // --- Case 6: directionOutOfRoad points toward the nearest edge ---
+    {
+        std::vector<RoadSegment> roads = {
+            makeRoad(0.f, 0.f, 100.f, 20.f, "right"), // horizontal strip, y in [0,20]
+        };
+        std::vector<Crosswalk> crosswalks;
+        QuadTree<std::size_t> tree = buildTree(roads);
+        RoadNetworkContext ctx{ roads, crosswalks, tree };
+
+        // Point near the top edge (y=2, closer to top than bottom/left/right for a wide road).
+        sf::Vector2f dir = RoadAwareness::directionOutOfRoad({ 50.f, 2.f }, 0, ctx);
+        check(dir.y < 0.f && std::abs(dir.x) < 0.01f, "Case 6: nearest edge from near the top is 'up'");
+
+        sf::Vector2f dir2 = RoadAwareness::directionOutOfRoad({ 50.f, 18.f }, 0, ctx);
+        check(dir2.y > 0.f && std::abs(dir2.x) < 0.01f, "Case 6: nearest edge from near the bottom is 'down'");
+    }
+
+    if (g_failures == 0) {
+        std::cout << "PASS: all RoadAwareness tests passed\n";
+        return 0;
+    }
+    std::cerr << "FAIL: " << g_failures << " RoadAwareness test(s) failed\n";
+    return 1;
+}

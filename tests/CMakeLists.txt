@@ -33,3 +33,28 @@ target_link_libraries (oop2_ex04_unit_tests sfml-graphics sfml-system)
 set_target_properties (oop2_ex04_unit_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 
 add_test (NAME IntersectionBuilderUnitTests COMMAND oop2_ex04_unit_tests)
+
+# Lightweight unit tests for RoadAwareness: pure geometry/logic (same
+# rationale as oop2_ex04_unit_tests above) - no window/game-loop dependency.
+add_executable (oop2_ex04_roadawareness_tests
+    RoadAwarenessTests.cpp
+    ../src/RoadAwareness.cpp
+)
+target_compile_features (oop2_ex04_roadawareness_tests PRIVATE cxx_std_23)
+target_include_directories (oop2_ex04_roadawareness_tests PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries (oop2_ex04_roadawareness_tests sfml-graphics sfml-system)
+set_target_properties (oop2_ex04_roadawareness_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+
+add_test (NAME RoadAwarenessUnitTests COMMAND oop2_ex04_roadawareness_tests)
+
+# Lightweight unit tests for QuadTree: pure data-structure logic, header-only,
+# no window/game-loop dependency.
+add_executable (oop2_ex04_quadtree_tests
+    QuadTreeTests.cpp
+)
+target_compile_features (oop2_ex04_quadtree_tests PRIVATE cxx_std_23)
+target_include_directories (oop2_ex04_quadtree_tests PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries (oop2_ex04_quadtree_tests sfml-graphics sfml-system)
+set_target_properties (oop2_ex04_quadtree_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+
+add_test (NAME QuadTreeUnitTests COMMAND oop2_ex04_quadtree_tests)

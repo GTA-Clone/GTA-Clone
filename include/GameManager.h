@@ -29,6 +29,7 @@
 #include "BloodPuddle.h"
 #include "Intersection.h"
 #include "Crosswalk.h"
+#include "RoadNetworkContext.h"
 
 enum class GameState {
     Menu,
@@ -67,8 +68,25 @@ public:
     // debug overlay (F9) and for later phases to build on.
     const std::vector<Intersection>& getIntersections() const { return intersections; }
     const std::vector<Crosswalk>& getCrosswalks() const { return crosswalks; }
+    PedestrianManager* getPedestrianManager() const { return pedestrianManager.get(); }
 
     bool isPositionBlocked(const sf::Vector2f& pos) const;
+
+    // Test-only hook: advances the game simulation by 'steps' fixed-size
+    // dt increments without touching the window/renderer, so automated
+    // tests can deterministically drive pedestrian navigation (crosswalk
+    // approach/crossing) without waiting on real time or opening a window.
+    void advanceSimulationForTesting(float dt, int steps);
+
+    // Test-only hooks for live visual verification without going through
+    // the mouse-driven main menu: simulateRestartForTesting() already
+    // reaches a fully populated Playing-state world directly, so a bounded
+    // test/smoke-check process can toggle the F9 overlay and render exactly
+    // one real frame (same render() the main loop uses) to inspect/capture,
+    // then exit - no menu click, no game loop.
+    void setIntersectionDebugForTesting(bool show) { m_showIntersectionDebug = show; }
+    void renderOneFrameForTesting() { render(); }
+    void setGameViewCenterForTesting(const sf::Vector2f& center) { gameView.setCenter(center); }
 
     // Diagnostic snapshot of the per-world-instance containers that
     // startGameFullscreen() repopulates on every restart. Used by the
@@ -119,6 +137,11 @@ private:
 
    //variables for the view of the game and managing the diferents  
     QuadTree<std::vector<sf::Vector2f>> blockedPolyTree{ sf::FloatRect(0, 0, 4640, 4672) };
+    // Phase 1 (pedestrian crosswalk awareness): indices into 'roads', rebuilt
+    // in buildIntersections() alongside intersections/crosswalks every world
+    // reset. Stores indices (not RoadSegment copies) so query results can be
+    // correlated back to Crosswalk::roadIndex - see RoadNetworkContext.h.
+    QuadTree<std::size_t> roadQueryTree{ sf::FloatRect(0, 0, 4640, 4672) };
     BulletPool                  bulletPool;
     sf::RenderWindow            window;
     sf::RenderTexture frozenBackgroundTexture;

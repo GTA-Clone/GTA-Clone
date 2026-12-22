@@ -124,18 +124,33 @@ IntersectionBuilder::Result IntersectionBuilder::build(
     // --- Phase C: validate and associate crosswalks ---
     for (const auto& rect : crosswalkRects) {
         std::size_t bestRoad = 0;
+        float bestCoverage = 0.f;
         float bestArea = 0.f;
         bool any = false;
 
         for (std::size_t i = 0; i < roads.size(); ++i) {
             sf::FloatRect overlap;
-            if (rect.intersects(roads[i].bounds, overlap)) {
-                float area = overlap.width * overlap.height;
-                if (area > bestArea) {
-                    bestArea = area;
-                    bestRoad = i;
-                    any = true;
-                }
+            if (!rect.intersects(roads[i].bounds, overlap))
+                continue;
+
+            // Prefer the road whose cross-section (the dimension
+            // perpendicular to its direction of travel) the crosswalk
+            // covers most fully, over raw overlap area. A crosswalk placed
+            // right at a junction can overlap two different roads by
+            // similar absolute area, but only one of them is the road it's
+            // actually meant to let pedestrians cross - that's the one
+            // whose full width the crosswalk spans, not necessarily the one
+            // with the larger raw intersection area.
+            float coverage = isVerticalDir(roads[i].direction)
+                ? overlap.width / roads[i].bounds.width
+                : overlap.height / roads[i].bounds.height;
+            float area = overlap.width * overlap.height;
+
+            if (coverage > bestCoverage || (coverage == bestCoverage && area > bestArea)) {
+                bestCoverage = coverage;
+                bestArea = area;
+                bestRoad = i;
+                any = true;
             }
         }
 

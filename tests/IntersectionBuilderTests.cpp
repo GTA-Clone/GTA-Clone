@@ -137,6 +137,28 @@ int main() {
         }
     }
 
+    // --- Case 8 (Phase 1 regression): crosswalk at a junction overlapping two
+    // roads by near-equal raw area must associate with the road it actually
+    // spans the full width of, not just the one with marginally larger
+    // overlap area. Modeled on the real map.tmj crosswalk at (335,1471):
+    // a 6-lane vertical road only partially overlapped (narrow sliver) vs. a
+    // 4-lane horizontal road whose full width the crosswalk spans.
+    {
+        std::vector<RoadSegment> roads = {
+            makeRoad(335.f, 600.f, 98.f, 1600.f, "up", 6),      // wide vertical road, crosswalk only grazes its width
+            makeRoad(300.f, 1471.f, 90.f, 205.f, "right", 4),   // narrower horizontal road, crosswalk spans its full height
+        };
+        std::vector<sf::FloatRect> crosswalkRects = {
+            sf::FloatRect(335.f, 1471.f, 30.f, 205.f), // 30 wide (~30% of road 0's width) x 205 tall (~100% of road 1's height)
+        };
+        auto result = IntersectionBuilder::build(roads, crosswalkRects);
+        check(result.crosswalks.size() == 1, "Case 8: setup sanity check - crosswalk accepted");
+        if (result.crosswalks.size() == 1) {
+            check(result.crosswalks[0].roadIndex == 1,
+                "Case 8: crosswalk associates with the road it fully spans, not the one with marginally larger overlap area");
+        }
+    }
+
     if (g_failures == 0) {
         std::cout << "PASS: all IntersectionBuilder tests passed\n";
         return 0;
