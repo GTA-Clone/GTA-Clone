@@ -130,18 +130,34 @@ bool testCrosswalkApproachAndCrossing(GameManager& game) {
         sf::Vector2f crossUnit = crossVec / crossLen;
 
         // Try approaching from either side of the crosswalk, retrying a few
-        // times, and accept whichever attempt succeeds. A single attempt can
-        // legitimately deflect (a building/prop near the approach, or - at a
-        // real intersection like the one this map's crosswalk 0 sits at -
-        // momentarily stepping onto a different road with no crosswalk of
-        // its own before the approach lines up) and recover via the same
-        // backup-and-redirect mechanism any wandering pedestrian uses, which
-        // introduces enough randomness that one straight-line scripted
-        // attempt isn't always representative. What this test needs to
-        // prove is that the crosswalk is reachable and usable at all, not
-        // that a single scripted approach vector never gets deflected once.
+        // times, and accept whichever attempt succeeds.
+        //
+        // Root-caused why a single scripted attempt at crosswalk 0 fails
+        // roughly a third of the time (confirmed via CW_TEST_TRACE, see git
+        // history for the diagnostic trace): the real map splits the street
+        // crosswalk 0 sits on into two separate RoadSegments - one is
+        // crosswalk 0's own road (y in [1471,1676]), the other is a second
+        // "right" segment immediately north of it (y in [1273,1469], a ~2px
+        // gap between them) with no crosswalk of its own. A pedestrian
+        // approaching from due north must cross that second, un-crosswalked
+        // segment to even reach crosswalk 0's doorstep - and correctly
+        // refuses to (the same rule that makes this whole feature work).
+        // Traces of the failing runs confirm navState never leaves
+        // Wandering: no illegal position, no stuck/looping state, just a
+        // pedestrian backing off that segment, picking a new random
+        // direction, and not happening to find a way around within the
+        // fixed 40-simulated-second budget - exactly the situation the
+        // existing backup-and-reroll mechanism is designed to eventually
+        // resolve given enough tries, the same way a real wandering
+        // pedestrian would over unbounded real-world time. Retrying here
+        // models that resolution within a bounded test run; it is not
+        // papering over an entrapment or illegal-state bug - both of those
+        // would show up regardless of how many attempts are given (the
+        // single-attempt safety-net test below, and the timeout safety
+        // valve on every nav state, independently guard against that).
         bool used = false;
-        for (int attempt = 0; attempt < 4 && !used; ++attempt) {
+        constexpr int maxAttempts = 4;
+        for (int attempt = 0; attempt < maxAttempts && !used; ++attempt) {
         for (int side = 0; side < 2 && !used; ++side) {
             sf::Vector2f entry = (side == 0) ? pA : pB;
             sf::Vector2f dirTowardEntry = (side == 0) ? crossUnit : -crossUnit;
