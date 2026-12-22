@@ -1567,6 +1567,356 @@ bool testTrafficLightsRenderCorrectly(GameManager& game) {
     return pass;
 }
 
+// Phase 4 (intersection management): unit-level check, directly against
+// IntersectionManager, that two conflicting vehicles can never both be
+// granted entry to the same intersection before either has physically
+// arrived. Uses real Vehicle* (via CarManager::spawnVehicleForTesting,
+// positioned irrelevantly far away - IntersectionManager itself has no
+// geometry knowledge at all, see its declaration comment) so this is a
+// true unit test of just the occupancy/queue logic, independent of
+// CarManager's own approach-detection geometry (covered separately by
+// testIntersectionDeadlockFreedomFourWay below).
+bool testIntersectionPreventsSimultaneousConflictingEntry(GameManager& game) {
+    bool pass = true;
+    CarManager* carManager = game.getCarManager();
+    pass &= check(carManager != nullptr, "Conflict-prevention test: car manager exists");
+    if (!carManager)
+        return pass;
+
+    IntersectionManager mgr;
+    mgr.reset(1);
+    mgr.beginFrame();
+
+    sf::Vector2f center(5150.f, 4850.f);
+    // Must stay within IntersectionManager's own distance-based staleness
+    // purge (kMaxQueueRelevanceDistance, 220px of 'center') - unlike the
+    // Vehicle's own road/lane fields, position is *not* fully irrelevant
+    // here, since requestEntry() purges granted/queued entries that have
+    // drifted too far from the intersection they're relevant to.
+    sf::Vector2f nearby(5150.f, 4900.f);
+    Vehicle* vUp = carManager->spawnVehicleForTesting(0, 0, nearby, "up");
+    Vehicle* vLeft = carManager->spawnVehicleForTesting(0, 0, nearby, "left");
+    pass &= check(vUp != nullptr && vLeft != nullptr, "Conflict-prevention test: both test vehicles spawned successfully");
+    if (!vUp || !vLeft)
+        return pass;
+
+    bool upGranted = mgr.requestEntry(0, vUp, "up", center);
+    pass &= check(upGranted, "Conflict-prevention test: the first vehicle (no occupants, empty queue) is granted entry");
+
+    bool leftGrantedWhileUpInFlight = mgr.requestEntry(0, vLeft, "left", center);
+    pass &= check(!leftGrantedWhileUpInFlight,
+        "Conflict-prevention test: a conflicting vehicle is denied while the first is still only granted (not yet an occupant)");
+
+    // vUp actually arrives (becomes a live occupant).
+    mgr.recordOccupant(0, vUp);
+    bool leftGrantedWhileUpOccupying = mgr.requestEntry(0, vLeft, "left", center);
+    pass &= check(!leftGrantedWhileUpOccupying,
+        "Conflict-prevention test: a conflicting vehicle is still denied while the first is a live occupant");
+
+    // vUp clears the intersection (next frame's occupancy snapshot simply
+    // doesn't include it anymore - see beginFrame()'s declaration comment).
+    mgr.beginFrame();
+    bool leftGrantedOnceClear = mgr.requestEntry(0, vLeft, "left", center);
+    pass &= check(leftGrantedOnceClear, "Conflict-prevention test: the conflicting vehicle is granted once the box is actually clear");
+
+    parkVehicleFarAway(vUp);
+    parkVehicleFarAway(vLeft);
+    return pass;
+}
+
+// Phase 4: unit-level check that the queue is strictly fair (FIFO) and
+// that a steady stream of non-conflicting arrivals can never starve a
+// conflicting vehicle that queued first - invariant 2/3 on
+// IntersectionManager's declaration comment, exercised directly.
+bool testIntersectionFairQueueNoStarvation(GameManager& game) {
+    bool pass = true;
+    CarManager* carManager = game.getCarManager();
+    pass &= check(carManager != nullptr, "Fair-queue test: car manager exists");
+    if (!carManager)
+        return pass;
+
+    IntersectionManager mgr;
+    mgr.reset(1);
+    sf::Vector2f center(5150.f, 4850.f);
+    // See testIntersectionPreventsSimultaneousConflictingEntry's comment
+    // on why this must stay within the distance-based staleness purge.
+    sf::Vector2f farAway(5150.f, 4900.f);
+
+    Vehicle* occupantC = carManager->spawnVehicleForTesting(0, 0, farAway, "left");
+    Vehicle* vA = carManager->spawnVehicleForTesting(0, 0, farAway, "up");
+    Vehicle* vB = carManager->spawnVehicleForTesting(0, 0, farAway, "up");
+    Vehicle* vD = carManager->spawnVehicleForTesting(0, 0, farAway, "up"); // arrives later, same axis as A/B
+    pass &= check(occupantC && vA && vB && vD, "Fair-queue test: all four test vehicles spawned successfully");
+    if (!occupantC || !vA || !vB || !vD)
+        return pass;
+
+    // Frame 1: C occupies (conflicting axis), A and B both arrive and are
+    // forced to queue behind the conflict.
+    mgr.beginFrame();
+    mgr.recordOccupant(0, occupantC);
+    pass &= check(!mgr.requestEntry(0, vA, "up", center), "Fair-queue test: A is denied while the conflicting occupant is present");
+    pass &= check(!mgr.requestEntry(0, vB, "up", center), "Fair-queue test: B is also denied while the conflicting occupant is present");
+    pass &= check(mgr.getQueueLength(0, center) == 2, "Fair-queue test: both A and B are now queued");
+
+    // Frame 2: C has left (not re-recorded). D arrives for the first time,
+    // same axis as A/B, box genuinely clear - but the queue is non-empty,
+    // so D must *not* be allowed to skip ahead of A/B (invariant 3).
+    mgr.beginFrame();
+    pass &= check(!mgr.requestEntry(0, vD, "up", center),
+        "Fair-queue test: a new same-axis arrival cannot skip a non-empty queue, even though it wouldn't itself conflict with anyone");
+
+    // A (front of queue) is granted now that the box is clear.
+    pass &= check(mgr.requestEntry(0, vA, "up", center), "Fair-queue test: A (front of queue) is granted once the box is clear");
+    pass &= check(mgr.getQueueLength(0, center) == 2, "Fair-queue test: B and D remain queued after A is popped");
+
+    // A actually arrives and clears; next frame B (new front) is granted.
+    mgr.recordOccupant(0, vA);
+    mgr.beginFrame();
+    pass &= check(mgr.requestEntry(0, vB, "up", center), "Fair-queue test: B (now front of queue) is granted in FIFO order, not starved");
+    pass &= check(mgr.getQueueLength(0, center) == 1, "Fair-queue test: only D remains queued after B is popped");
+
+    mgr.recordOccupant(0, vB);
+    mgr.beginFrame();
+    pass &= check(mgr.requestEntry(0, vD, "up", center), "Fair-queue test: D is finally granted once it reaches the front - never starved");
+
+    parkVehicleFarAway(occupantC);
+    parkVehicleFarAway(vA);
+    parkVehicleFarAway(vB);
+    parkVehicleFarAway(vD);
+    return pass;
+}
+
+// Phase 4: unit-level check that stale queue entries (destroyed/
+// deactivated, or simply driven far away without ever entering) are
+// purged rather than permanently blocking the queue behind them -
+// directly guards against both the stale-vehicle-reference and the
+// starvation-via-a-ghost-entry failure modes.
+bool testIntersectionStaleEntriesArePurged(GameManager& game) {
+    bool pass = true;
+    CarManager* carManager = game.getCarManager();
+    pass &= check(carManager != nullptr, "Stale-entry test: car manager exists");
+    if (!carManager)
+        return pass;
+
+    IntersectionManager mgr;
+    mgr.reset(1);
+    sf::Vector2f center(5150.f, 4850.f);
+    sf::Vector2f nearby(5150.f, 4900.f);
+
+    Vehicle* occupantC = carManager->spawnVehicleForTesting(0, 0, nearby, "left");
+    Vehicle* vAbandoned = carManager->spawnVehicleForTesting(0, 0, nearby, "up");
+    Vehicle* vDeactivated = carManager->spawnVehicleForTesting(0, 0, nearby, "up");
+    Vehicle* vReal = carManager->spawnVehicleForTesting(0, 0, nearby, "up");
+    pass &= check(occupantC && vAbandoned && vDeactivated && vReal, "Stale-entry test: all four test vehicles spawned successfully");
+    if (!occupantC || !vAbandoned || !vDeactivated || !vReal)
+        return pass;
+
+    mgr.beginFrame();
+    mgr.recordOccupant(0, occupantC);
+    mgr.requestEntry(0, vAbandoned, "up", center);
+    mgr.requestEntry(0, vDeactivated, "up", center);
+    mgr.requestEntry(0, vReal, "up", center);
+    pass &= check(mgr.getQueueLength(0, center) == 3, "Stale-entry test: all three are initially queued");
+
+    // vAbandoned drives far away without ever entering (e.g. took a
+    // different turn). vDeactivated simulates having been destroyed -
+    // setDestroyed(true) only, deliberately *not* setActive(false): that
+    // would make this still-referenced-elsewhere (vehicles list, this
+    // test) pool vehicle look free to VehiclePool::getVehicle() before
+    // CarManager's own cleanup loop has actually removed it, letting a
+    // later spawn hand out the same pointer a second time while this
+    // test still holds it - isStale() below already treats isDestroyed()
+    // the same as !isActive() for purge purposes, so this is sufficient.
+    vAbandoned->setPosition({ -50000.f, -50000.f });
+    vDeactivated->setDestroyed(true);
+
+    std::vector<Vehicle*> snapshot = mgr.getQueueSnapshot(0, center);
+    pass &= check(snapshot.size() == 1 && snapshot[0] == vReal,
+        "Stale-entry test: both the abandoned and the deactivated entry are purged, leaving only the real one");
+
+    parkVehicleFarAway(occupantC);
+    parkVehicleFarAway(vReal);
+    return pass;
+}
+
+// Phase 4 integration test: four vehicles approach the same intersection
+// simultaneously, one from each direction (two conflicting axis pairs),
+// using a fully synthetic context passed directly to CarManager::update()
+// (same technique as testVehicleYieldsToCrossingPedestrianDespiteGreenLight
+// in Phase 3 - there is no real intersection with all four approaches
+// cleanly drivable from a single controlled starting setup, and this
+// needs precise control over all four approach vectors anyway). Confirms
+// every one of them eventually clears the intersection within a bounded
+// number of frames - the actual deadlock-freedom guarantee, not just the
+// unit-level invariants above.
+bool testIntersectionDeadlockFreedomFourWay(GameManager& game) {
+    bool pass = true;
+    CarManager* carManager = game.getCarManager();
+    pass &= check(carManager != nullptr, "Deadlock-freedom test: car manager exists");
+    if (!carManager)
+        return pass;
+
+    RoadSegment road;
+    road.bounds = sf::FloatRect(5000.f, 4700.f, 300.f, 300.f);
+    road.direction = "right";
+    road.lanes = 1;
+    std::vector<RoadSegment> roads = { road };
+    std::vector<Crosswalk> crosswalks;
+
+    QuadTree<std::size_t> roadTree(sf::FloatRect(5000.f, 4500.f, 1000.f, 1000.f));
+    roadTree.insert(road.bounds, 0);
+    RoadNetworkContext roadContext{ roads, crosswalks, roadTree };
+
+    Intersection inter;
+    inter.id = 0;
+    inter.center = { 5150.f, 4850.f };
+    inter.bounds = sf::FloatRect(5130.f, 4830.f, 40.f, 40.f);
+    inter.approachRoadIndices = { 0 };
+    std::vector<Intersection> intersections = { inter };
+    std::vector<bool> managed = { true };
+
+    IntersectionManager mgr;
+    mgr.reset(1);
+    IntersectionManagementContext intersectionContext{ intersections, managed, mgr };
+
+    std::unordered_map<std::size_t, TrafficLightController> controllers; // no light here - uncontrolled intersection
+    std::vector<bool> trafficControlled = { false };
+    TrafficLightContext trafficLightContext{ intersections, trafficControlled, controllers };
+    std::vector<bool> crosswalkOccupied;
+
+    sf::Vector2f center = inter.center;
+    sf::View view(sf::FloatRect(center.x - 2000.f, center.y - 2000.f, 4000.f, 4000.f));
+
+    struct Approach { sf::Vector2f start; std::string dir; };
+    std::vector<Approach> approaches = {
+        { center + sf::Vector2f(0.f, 80.f), "up" },
+        { center + sf::Vector2f(0.f, -80.f), "down" },
+        { center + sf::Vector2f(80.f, 0.f), "left" },
+        { center + sf::Vector2f(-80.f, 0.f), "right" },
+    };
+    std::vector<Vehicle*> testVehicles;
+    for (const auto& a : approaches) {
+        Vehicle* v = carManager->spawnVehicleForTesting(0, 0, a.start, a.dir);
+        testVehicles.push_back(v);
+        pass &= check(v != nullptr, "Deadlock-freedom test: approach vehicle (" + a.dir + ") spawned successfully");
+    }
+    if (std::any_of(testVehicles.begin(), testVehicles.end(), [](Vehicle* v) { return v == nullptr; }))
+        return pass;
+
+    const float dt = 0.1f;
+    std::vector<bool> everOccupied(4, false);
+    std::vector<bool> everCleared(4, false);
+    for (int s = 0; s < 400; ++s) { // 40 simulated seconds - generous bound to prove no permanent deadlock
+        // Unlike GameManager::update() (which calls this before every
+        // carManager->update()), nothing else calls this for a direct,
+        // synthetic CarManager::update() invocation like this test's -
+        // without it, occupantsThisFrame would just accumulate forever
+        // instead of reflecting only *this* frame's true occupants.
+        mgr.beginFrame();
+        carManager->update(dt, {}, view, roadContext, crosswalkOccupied, trafficLightContext, intersectionContext);
+        for (std::size_t i = 0; i < testVehicles.size(); ++i) {
+            bool inside = inter.bounds.contains(testVehicles[i]->getPosition());
+            if (inside) everOccupied[i] = true;
+            if (everOccupied[i] && !inside) everCleared[i] = true; // was inside, now isn't = cleared it
+        }
+    }
+    for (std::size_t i = 0; i < approaches.size(); ++i) {
+        pass &= check(everOccupied[i], "Deadlock-freedom test: the " + approaches[i].dir + " approach eventually entered the intersection");
+        pass &= check(everCleared[i], "Deadlock-freedom test: the " + approaches[i].dir + " approach eventually cleared the intersection (no permanent deadlock)");
+    }
+
+    for (Vehicle* v : testVehicles)
+        parkVehicleFarAway(v);
+    return pass;
+}
+
+// Phase 4 integration test: confirms occupants of a *real* intersection
+// are genuinely never gated - keeps driving (speed stays well above 0,
+// isWaitingForIntersection() never true) for the entire time it's
+// physically inside, matching IntersectionManager's invariant 1 against
+// the real game world/CarManager pipeline rather than a synthetic one.
+bool testIntersectionOccupantsClearSafely(GameManager& game) {
+    bool pass = true;
+    const auto& intersections = game.getIntersections();
+    const auto& managed = game.getIntersectionManaged();
+    const auto& roads = game.getRoads();
+    CarManager* carManager = game.getCarManager();
+    pass &= check(carManager != nullptr, "Safe-clearing test: car manager exists");
+    if (!carManager)
+        return pass;
+
+    std::size_t interIdx = 0;
+    for (; interIdx < intersections.size() && interIdx < managed.size(); ++interIdx) {
+        if (managed[interIdx] && !intersections[interIdx].approachRoadIndices.empty())
+            break;
+    }
+    pass &= check(interIdx < intersections.size(), "Safe-clearing test: at least one managed intersection with an approach road exists");
+    if (interIdx >= intersections.size())
+        return pass;
+
+    std::size_t roadIdx = intersections[interIdx].approachRoadIndices[0];
+    pass &= check(roadIdx < roads.size(), "Safe-clearing test: the approach road index is in range");
+    if (roadIdx >= roads.size())
+        return pass;
+    const RoadSegment& road = roads[roadIdx];
+
+    sf::Vector2f dirVec(0.f, 0.f);
+    if (road.direction == "up") dirVec = { 0.f, -1.f };
+    else if (road.direction == "down") dirVec = { 0.f, 1.f };
+    else if (road.direction == "left") dirVec = { -1.f, 0.f };
+    else if (road.direction == "right") dirVec = { 1.f, 0.f };
+    pass &= check(dirVec.x != 0.f || dirVec.y != 0.f, "Safe-clearing test: the approach road has a recognized direction");
+    if (dirVec.x == 0.f && dirVec.y == 0.f)
+        return pass;
+
+    sf::Vector2f center = intersections[interIdx].center;
+    game.setGameViewSizeForTesting({ 4000.f, 4000.f });
+    game.setGameViewCenterForTesting(center);
+
+    sf::Vector2f startPos = center - dirVec * 80.f;
+    Vehicle* vehicle = carManager->spawnVehicleForTesting(roadIdx, 0, startPos, road.direction);
+    pass &= check(vehicle != nullptr, "Safe-clearing test: test vehicle spawned successfully");
+    if (!vehicle)
+        return pass;
+
+    const float dt = 0.1f;
+    bool wasEverOccupant = false;
+    bool gatedWhileOccupant = false;
+    for (int s = 0; s < 150; ++s) {
+        game.advanceSimulationForTesting(dt, 1);
+        bool inside = intersections[interIdx].bounds.contains(vehicle->getPosition());
+        if (inside) {
+            wasEverOccupant = true;
+            if (vehicle->isWaitingForIntersection() || vehicle->getSpeed() < 10.f)
+                gatedWhileOccupant = true;
+        }
+    }
+    pass &= check(wasEverOccupant, "Safe-clearing test: the vehicle actually entered the intersection at some point");
+    pass &= check(!gatedWhileOccupant, "Safe-clearing test: the vehicle was never gated or slowed while a live occupant");
+
+    parkVehicleFarAway(vehicle);
+    return pass;
+}
+
+// Phase 4: coarse performance guard - with 329 intersections now managed
+// (vs. 2 for traffic lights), confirms simulating a representative
+// number of frames of the full, real, ambient-population world still
+// completes comfortably quickly. Not a tight benchmark (wall-clock
+// timing on a shared CI-like machine is inherently noisy) - just a
+// generous upper bound that would fail loudly if this feature
+// accidentally became quadratic or worse.
+bool testIntersectionManagementPerformanceBounded(GameManager& game) {
+    bool pass = true;
+    auto start = std::chrono::steady_clock::now();
+    game.advanceSimulationForTesting(0.1f, 100); // 10 simulated seconds of the real, full world
+    auto elapsed = std::chrono::steady_clock::now() - start;
+    double seconds = std::chrono::duration<double>(elapsed).count();
+    pass &= check(seconds < 20.0,
+        "Performance test: 100 simulated frames of the full world (329 managed intersections) complete in well under 20s (actual: "
+        + std::to_string(seconds) + "s)");
+    return pass;
+}
+
 // Phase 3 (traffic lights): explicitly verifies that a world restart
 // resets every controlled intersection's TrafficLightController back to
 // its initial phase/timer, rather than a stale mid-cycle phase surviving
@@ -1595,6 +1945,30 @@ bool testTrafficLightsResetOnRestart(GameManager& game) {
     }
     pass &= check(anyAdvanced, "Traffic-light reset test: simulating time actually advances a controller's phase/timer");
 
+    // Phase 4: also force a vehicle into some intersection's queue before
+    // restarting, directly via the IntersectionManager (no geometry
+    // needed - see its declaration comment), so the post-restart check
+    // below can't pass merely because nothing was ever queued to begin
+    // with.
+    IntersectionManager& mgrBefore = game.getIntersectionManager();
+    CarManager* carManager = game.getCarManager();
+    pass &= check(carManager != nullptr, "Traffic-light reset test: car manager exists");
+    // Must stay within IntersectionManager's own distance-based staleness
+    // purge of whichever center is used below - see
+    // testIntersectionPreventsSimultaneousConflictingEntry's comment.
+    sf::Vector2f intersectionCenter = game.getIntersections().empty() ? sf::Vector2f(0.f, 0.f) : game.getIntersections()[0].center;
+    if (carManager) {
+        Vehicle* occupant = carManager->spawnVehicleForTesting(0, 0, intersectionCenter, "left");
+        Vehicle* queued = carManager->spawnVehicleForTesting(0, 0, intersectionCenter, "up");
+        if (occupant && queued) {
+            mgrBefore.beginFrame();
+            mgrBefore.recordOccupant(0, occupant);
+            mgrBefore.requestEntry(0, queued, "up", intersectionCenter);
+            pass &= check(mgrBefore.getQueueLength(0, intersectionCenter) == 1,
+                "Traffic-light reset test: a vehicle is actually queued at intersection 0 before restarting");
+        }
+    }
+
     game.simulateRestartForTesting();
 
     const auto& afterLights = game.getTrafficLights();
@@ -1607,6 +1981,13 @@ bool testTrafficLightsResetOnRestart(GameManager& game) {
         }
     }
     pass &= check(allReset, "Traffic-light reset test: every controller is back at a fresh VerticalGreen phase after restarting");
+
+    IntersectionManager& mgrAfter = game.getIntersectionManager();
+    sf::Vector2f intersectionCenterAfter = game.getIntersections().empty() ? sf::Vector2f(0.f, 0.f) : game.getIntersections()[0].center;
+    pass &= check(mgrAfter.getQueueLength(0, intersectionCenterAfter) == 0,
+        "Traffic-light reset test: intersection 0's queue is empty again after restarting - no stale pre-restart vehicle survives");
+    pass &= check(mgrAfter.getOccupantCount(0) == 0,
+        "Traffic-light reset test: intersection 0's occupancy is also clear immediately after restarting");
 
     return pass;
 }
@@ -1860,8 +2241,23 @@ int main(int argc, char** argv) {
         if (!testTrafficLightsRenderCorrectly(game))
             pass = false;
 
+        // Phase 4 (intersection management).
+        if (!testIntersectionPreventsSimultaneousConflictingEntry(game))
+            pass = false;
+        if (!testIntersectionFairQueueNoStarvation(game))
+            pass = false;
+        if (!testIntersectionStaleEntriesArePurged(game))
+            pass = false;
+        if (!testIntersectionDeadlockFreedomFourWay(game))
+            pass = false;
+        if (!testIntersectionOccupantsClearSafely(game))
+            pass = false;
+        if (!testIntersectionManagementPerformanceBounded(game))
+            pass = false;
+
         // Must run last: performs a real restart, invalidating every
         // pointer any earlier test above held into the previous world.
+        // Also covers Phase 4's IntersectionManager reset (see inside).
         if (!testTrafficLightsResetOnRestart(game))
             pass = false;
     }
