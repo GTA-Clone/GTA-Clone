@@ -5,6 +5,7 @@
 #include "RoadNetworkContext.h"
 #include "TrafficLightContext.h"
 #include "IntersectionManagementContext.h"
+#include "RoutingContext.h"
 #include <vector>
 #include <SFML/Graphics.hpp>
 #include <memory>
@@ -47,6 +48,15 @@ public:
         const RoadNetworkContext& roadContext, const std::vector<bool>& crosswalkOccupied,
         const TrafficLightContext& trafficLightContext, const IntersectionManagementContext& intersectionContext);
 
+    // Phase 5 (intelligent vehicle routing): additionally routing-aware
+    // overload, used once GameManager also has a RoutingContext
+    // available. Added as a further overload for the same zero-impact-
+    // on-existing-callers reason as the ones above.
+    void update(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons, const sf::View& view,
+        const RoadNetworkContext& roadContext, const std::vector<bool>& crosswalkOccupied,
+        const TrafficLightContext& trafficLightContext, const IntersectionManagementContext& intersectionContext,
+        const RoutingContext& routingContext);
+
     void draw(sf::RenderTarget& window);
 
     std::vector<Vehicle*>& getVehicles();
@@ -88,7 +98,8 @@ private:
     // yet passing road/crosswalk data), rather than duplicating this loop.
     void updateImpl(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons, const sf::View& view,
         const RoadNetworkContext* roadContext, const std::vector<bool>* crosswalkOccupied,
-        const TrafficLightContext* trafficLightContext, const IntersectionManagementContext* intersectionContext);
+        const TrafficLightContext* trafficLightContext, const IntersectionManagementContext* intersectionContext,
+        const RoutingContext* routingContext = nullptr);
 
     // Phase 2: if 'vehicle' is on a road with an occupied crosswalk ahead
     // within stopping distance, applies a (repeatedly refreshed, not fixed)
@@ -118,6 +129,16 @@ private:
     // this frame.
     bool tryEnterIntersection(Vehicle& vehicle, const RoadNetworkContext& roadContext,
         const IntersectionManagementContext& intersectionContext);
+
+    // Phase 5 (intelligent vehicle routing) - see each one's definition
+    // comment in CarManager.cpp for the reasoning; declared together
+    // here since they only ever call each other.
+    bool tryExecuteTurnOnto(Vehicle& vehicle, const RoadSegment* nextRoad, int nextLaneIndex,
+        std::string* outRejectReason = nullptr);
+    std::size_t roadIndexOf(const RoadSegment* road) const;
+    int pickLaneForDirection(const RoadSegment& road, const std::string& direction);
+    void assignRandomDestination(Vehicle& vehicle, const RoutingContext& routingContext);
+    bool tryFollowRoute(Vehicle& vehicle, const RoutingContext& routingContext);
 
     sf::Vector2f forwardPoint; // debug
     struct DebugPoint {

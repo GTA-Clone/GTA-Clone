@@ -22,6 +22,13 @@ void VehiclePool::returnVehicle(Vehicle* vehicle) {
     if (vehicle) {
         vehicle->setActive(false);
         vehicle->setDestroyed(false);
+        // Phase 5 (intelligent vehicle routing): this same Vehicle
+        // object will be handed back out by a future getVehicle() call
+        // for a completely unrelated spawn - without this, that new
+        // spawn would inherit whatever destination/route this journey
+        // left behind, and could even start "mid-route" against a node
+        // that no longer has anything to do with its new position.
+        vehicle->clearRoute();
     }
 }
 

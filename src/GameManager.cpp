@@ -504,7 +504,8 @@ void GameManager::update(float dt) {
                 carManager->update(dt, blockedPolygons, gameView,
                     RoadNetworkContext{ roads, crosswalks, roadQueryTree }, crosswalkOccupied,
                     TrafficLightContext{ intersections, intersectionHasTrafficLight, trafficLights },
-                    IntersectionManagementContext{ intersections, intersectionManaged, intersectionManager });
+                    IntersectionManagementContext{ intersections, intersectionManaged, intersectionManager },
+                    RoutingContext{ roadGraph, router });
             }
             else {
                 carManager->update(dt, blockedPolygons, gameView);
@@ -1177,6 +1178,45 @@ void GameManager::renderIntersectionDebugOverlay(sf::RenderTarget& target) {
         }
     }
 
+    // Phase 5 (intelligent vehicle routing): the planned route for every
+    // active vehicle currently following one - a thin polyline from its
+    // current position through each remaining waypoint to its
+    // destination. Cyan is otherwise unused by this overlay (traffic-
+    // light greens/reds/yellows, the yellow crosswalk box, the purple
+    // "Queued" marker above).
+    if (carManager) {
+        const sf::Color routeColor(0, 220, 220, 220);
+        const RoadGraph& graph = roadGraph;
+        for (const auto* vehicle : carManager->getVehicles()) {
+            if (!vehicle->isActive() || !vehicle->hasDestination())
+                continue;
+
+            std::vector<sf::Vector2f> waypoints;
+            waypoints.push_back(vehicle->getPosition());
+            for (std::size_t node : vehicle->getRoute()) {
+                if (node < graph.nodeCount())
+                    waypoints.push_back(graph.node(node).exitPoint);
+            }
+            if (waypoints.size() < 2)
+                continue;
+
+            sf::VertexArray line(sf::LineStrip, waypoints.size());
+            for (std::size_t i = 0; i < waypoints.size(); ++i) {
+                line[i].position = waypoints[i];
+                line[i].color = routeColor;
+            }
+            target.draw(line);
+
+            sf::CircleShape destMarker(6.f);
+            destMarker.setOrigin(6.f, 6.f);
+            destMarker.setPosition(waypoints.back());
+            destMarker.setFillColor(sf::Color::Transparent);
+            destMarker.setOutlineColor(routeColor);
+            destMarker.setOutlineThickness(2.f);
+            target.draw(destMarker);
+        }
+    }
+
     // Phase 4: occupancy/queue-length text for every intersection that
     // currently has either, so this doesn't clutter the overlay with a
     // "0/0" label at all 329 intersections - only the ones with live
@@ -1334,6 +1374,13 @@ void GameManager::resetWorldState() {
     trafficLights.clear();
     intersectionManaged.clear();
     intersectionManager.reset(0);
+    // Phase 5 (intelligent vehicle routing): a stale cached route (or
+    // route built against the previous world's graph) is meaningless
+    // once that graph is gone - see Router's declaration comment.
+    // roadGraph itself is fully rebuilt from scratch by
+    // buildIntersectionManagement() below on the next restart, so
+    // nothing further is needed for it here.
+    router.reset();
 }
 
 void GameManager::buildIntersections() {
@@ -1375,6 +1422,13 @@ void GameManager::buildIntersectionManagement() {
     // scope can be dialed back later with no further plumbing changes.
     intersectionManaged.assign(intersections.size(), true);
     intersectionManager.reset(intersections.size());
+
+    // Phase 5 (intelligent vehicle routing): built fresh every world
+    // reset, same lifecycle as intersectionManager above - 'roads' is
+    // fully finalized by this point (see buildIntersections()'s
+    // declaration comment) and never mutated again this world instance.
+    roadGraph.build(roads);
+    router.reset();
 }
 
 void GameManager::buildTrafficLights() {
@@ -1421,6 +1475,26 @@ void GameManager::advanceSimulationForTesting(float dt, int steps) {
     // Test-only: has no effect on real gameplay, which never calls this.
     m_isAwaitingTaskStart = false;
     for (int i = 0; i < steps; ++i) {
+        // Test-only: the headless test player never takes any input and
+        // has nothing to gain from real health semantics, but ambient
+        // hazards (police contact, stray fire, ...) can still occasionally
+        // chip away at it exactly as if it were really playing. If health
+        // ever reached 0, update() below shows the "wasted" screen and,
+        // after a few real-time seconds, silently calls
+        // startGameFullscreen() again - destroying and recreating every
+        // manager (pedestrianManager, carManager, ...) mid-test. Several
+        // regression tests deliberately hold a raw manager/Vehicle/
+        // Pedestrian pointer across many calls to this very function (by
+        // design - it's the only way to drive deterministic, multi-frame
+        // scenarios), so an implicit reset like that turns every such
+        // pointer into a dangling one. Topping health up on every single
+        // step (not just once per test, or once per long-running test
+        // function) is what actually closes this for good, regardless of
+        // which test is running or how long its own loop is - no test
+        // reads or asserts on player health, so this has no effect on any
+        // test's own behavior.
+        if (player)
+            player->setHealth(MaxHealth);
         update(dt);
     }
 }
