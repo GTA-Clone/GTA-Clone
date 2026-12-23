@@ -263,6 +263,46 @@ int main() {
         check(foundWrongRoad == -1, "Case 8: an intersection not approached by the given road is not flagged");
     }
 
+    // --- Case 9 (Phase 5): legal-turn predicates, actualLaneDirection, isPathDriveable ---
+    {
+        check(RoadAwareness::isLegalStraight("up", "up"), "Case 9: same direction is a legal straight");
+        check(!RoadAwareness::isLegalStraight("up", "down"), "Case 9: opposite direction is not a legal straight");
+
+        check(RoadAwareness::isLegalLeftTurn("up", "left"), "Case 9: up->left is a legal left turn");
+        check(RoadAwareness::isLegalRightTurn("up", "right"), "Case 9: up->right is a legal right turn");
+        check(!RoadAwareness::isLegalLeftTurn("up", "right"), "Case 9: up->right is not a legal left turn");
+        check(!RoadAwareness::isLegalRightTurn("up", "left"), "Case 9: up->left is not a legal right turn");
+
+        check(!RoadAwareness::isLegalTurn("up", "down"), "Case 9: a 180-degree reversal is never a legal turn (handled separately as an in-place maneuver)");
+        check(RoadAwareness::isLegalTurn("up", "up") && RoadAwareness::isLegalTurn("up", "left") && RoadAwareness::isLegalTurn("up", "right"),
+            "Case 9: isLegalTurn accepts straight, left, and right");
+
+        RoadSegment oneWay = makeRoad(0.f, 0.f, 100.f, 300.f, "up");
+        oneWay.is2D = false;
+        oneWay.lanes = 2;
+        check(RoadAwareness::actualLaneDirection(oneWay, 0) == "up" && RoadAwareness::actualLaneDirection(oneWay, 1) == "up",
+            "Case 9: a one-way road reports the same direction for every lane");
+
+        RoadSegment twoWay = makeRoad(0.f, 0.f, 100.f, 300.f, "up"); // is2D = true, lanes = 2 by default
+        check(RoadAwareness::actualLaneDirection(twoWay, 0) == "down",
+            "Case 9: a two-way road's first (reverse) lane-half travels opposite to its nominal direction");
+        check(RoadAwareness::actualLaneDirection(twoWay, 1) == "up",
+            "Case 9: a two-way road's second (forward) lane-half travels its nominal direction");
+
+        RoadSegment twoWaySingleLane = makeRoad(0.f, 0.f, 100.f, 300.f, "up");
+        twoWaySingleLane.lanes = 1; // is2D but no actual reverse half (half == 0)
+        check(RoadAwareness::actualLaneDirection(twoWaySingleLane, 0) == "up",
+            "Case 9: is2D with fewer than 2 lanes has no reverse half - falls back to the nominal direction");
+
+        RoadSegment straightRoad = makeRoad(0.f, 0.f, 100.f, 300.f, "up");
+        check(RoadAwareness::isPathDriveable(straightRoad, { 50.f, 290.f }, "up", 50.f),
+            "Case 9: walking from well inside a road toward its far end stays driveable");
+        check(!RoadAwareness::isPathDriveable(straightRoad, { 50.f, 20.f }, "up", 50.f),
+            "Case 9: walking off the near end of a road is not driveable");
+        check(!RoadAwareness::isPathDriveable(straightRoad, { 50.f, 150.f }, "sideways", 50.f),
+            "Case 9: an unrecognized direction is never driveable (fail safe)");
+    }
+
     if (g_failures == 0) {
         std::cout << "PASS: all RoadAwareness tests passed\n";
         return 0;

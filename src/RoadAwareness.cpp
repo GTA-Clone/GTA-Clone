@@ -186,6 +186,58 @@ int findControlledIntersectionAhead(const sf::Vector2f& from, const sf::Vector2f
     return best;
 }
 
+bool isLegalStraight(const std::string& from, const std::string& to) {
+    return from == to;
+}
+
+bool isLegalLeftTurn(const std::string& from, const std::string& to) {
+    return (from == "up" && to == "left") ||
+        (from == "left" && to == "down") ||
+        (from == "down" && to == "right") ||
+        (from == "right" && to == "up");
+}
+
+bool isLegalRightTurn(const std::string& from, const std::string& to) {
+    return (from == "up" && to == "right") ||
+        (from == "right" && to == "down") ||
+        (from == "down" && to == "left") ||
+        (from == "left" && to == "up");
+}
+
+bool isLegalTurn(const std::string& from, const std::string& to) {
+    return isLegalStraight(from, to) || isLegalLeftTurn(from, to) || isLegalRightTurn(from, to);
+}
+
+std::string actualLaneDirection(const RoadSegment& road, int laneIndex) {
+    if (!road.is2D)
+        return road.direction;
+    int half = road.lanes / 2;
+    if (half > 0 && laneIndex < half) {
+        if (road.direction == "right") return "left";
+        if (road.direction == "left") return "right";
+        if (road.direction == "up") return "down";
+        if (road.direction == "down") return "up";
+    }
+    return road.direction;
+}
+
+bool isPathDriveable(const RoadSegment& road, const sf::Vector2f& from, const std::string& direction, float length) {
+    constexpr int steps = 10;
+    sf::Vector2f dirVec;
+    if (direction == "right")      dirVec = { 1.f, 0.f };
+    else if (direction == "left")  dirVec = { -1.f, 0.f };
+    else if (direction == "up")    dirVec = { 0.f, -1.f };
+    else if (direction == "down")  dirVec = { 0.f, 1.f };
+    else return false;
+
+    for (int i = 2; i <= steps; ++i) {
+        sf::Vector2f point = from + dirVec * (length * (float(i) / steps));
+        if (!road.bounds.contains(point))
+            return false;
+    }
+    return true;
+}
+
 sf::Vector2f directionOutOfRoad(const sf::Vector2f& point, std::size_t roadIndex, const RoadNetworkContext& ctx) {
     const sf::FloatRect& b = ctx.roads[roadIndex].bounds;
     float distLeft = point.x - b.left;
