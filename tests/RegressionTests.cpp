@@ -2593,6 +2593,277 @@ bool testVehicleRouteClearedOnPoolRecycle(GameManager& game) {
     return pass;
 }
 
+// Phase 5 finalization review: verifies the narrowed collision-avoidance
+// deadlock fix (see CarManager.cpp's collision-check declaration
+// comment) didn't trade a deadlock for a new safety gap. A vehicle
+// approaching from behind at full cruising speed - not yet stopped for
+// anything itself - must still brake via the generic collision-
+// avoidance check and never overlap a vehicle legitimately stopped
+// ahead of it at the same red light. Uses two real vehicles and the
+// real traffic-light gate chain (same setup as Route-safety test)
+// rather than hand-set flags, so the fix's actual exemption condition
+// (both vehicles' real isStoppedForRedLight()/getSpeed() state) is
+// genuinely exercised, not bypassed.
+bool testFastApproachingVehicleStillBrakesForStoppedVehicle(GameManager& game) {
+    bool pass = true;
+    const auto& intersections = game.getIntersections();
+    const auto& controlled = game.getIntersectionHasTrafficLight();
+    const auto& roads = game.getRoads();
+
+    std::size_t interIdx = intersections.size();
+    for (std::size_t i = 0; i < intersections.size() && i < controlled.size(); ++i) {
+        if (controlled[i]) { interIdx = i; break; }
+    }
+    pass &= check(interIdx < intersections.size(), "Rear-end-safety test: at least one real intersection is controlled");
+    if (interIdx >= intersections.size())
+        return pass;
+
+    std::size_t horizontalRoadIdx = roads.size();
+    for (std::size_t r : intersections[interIdx].approachRoadIndices) {
+        if (r < roads.size() && (roads[r].direction == "left" || roads[r].direction == "right")) {
+            horizontalRoadIdx = r;
+            break;
+        }
+    }
+    pass &= check(horizontalRoadIdx < roads.size(), "Rear-end-safety test: the controlled intersection has a horizontal approach road");
+    if (horizontalRoadIdx >= roads.size())
+        return pass;
+
+    const RoadSegment& road = roads[horizontalRoadIdx];
+    sf::Vector2f dirVec = (road.direction == "right") ? sf::Vector2f(1.f, 0.f) : sf::Vector2f(-1.f, 0.f);
+    sf::Vector2f center = intersections[interIdx].center;
+
+    game.setGameViewSizeForTesting({ 4000.f, 4000.f });
+    game.setGameViewCenterForTesting(center);
+
+    const float dt = 0.1f;
+    bool becameRed = false;
+    for (int s = 0; s < 250 && !becameRed; ++s) {
+        game.advanceSimulationForTesting(dt, 1);
+        auto it = game.getTrafficLights().find(interIdx);
+        if (it != game.getTrafficLights().end() && it->second.getStateForDirection(road.direction) == SignalState::Red)
+            becameRed = true;
+    }
+    pass &= check(becameRed, "Rear-end-safety test: the horizontal approach's light reaches Red within one cycle");
+    if (!becameRed)
+        return pass;
+
+    CarManager* carManager = game.getCarManager();
+    pass &= check(carManager != nullptr, "Rear-end-safety test: car manager exists");
+    if (!carManager)
+        return pass;
+
+    // Front vehicle: right at the stop line, catches the red light
+    // almost immediately. Back vehicle: far enough behind that it's
+    // still closing the distance at full cruise speed once the front
+    // one is already fully, legitimately stopped - the exact scenario
+    // the narrowed exemption needs to stay safe for.
+    sf::Vector2f frontStart = center - dirVec * 90.f;
+    sf::Vector2f backStart = center - dirVec * 250.f;
+    Vehicle* front = carManager->spawnVehicleForTesting(horizontalRoadIdx, 0, frontStart, road.direction);
+    Vehicle* back = carManager->spawnVehicleForTesting(horizontalRoadIdx, 0, backStart, road.direction);
+    pass &= check(front != nullptr && back != nullptr, "Rear-end-safety test: both test vehicles spawned successfully");
+    if (!front || !back)
+        return pass;
+
+    bool everOverlapped = false;
+    bool frontEverStoppedForRed = false;
+    for (int s = 0; s < 150; ++s) {
+        game.advanceSimulationForTesting(dt, 1);
+        if (front->getSprite().getGlobalBounds().intersects(back->getSprite().getGlobalBounds()))
+            everOverlapped = true;
+        if (front->isStoppedForRedLight())
+            frontEverStoppedForRed = true;
+    }
+    pass &= check(!everOverlapped,
+        "Rear-end-safety test: a vehicle approaching from behind never overlaps a vehicle legitimately stopped ahead of it at the same red light");
+    // Tracked across the whole run, not just the final frame - the light
+    // may have legitimately cycled back to green for this approach
+    // before the run ends, which would be a correct resumption, not a
+    // test failure.
+    pass &= check(frontEverStoppedForRed,
+        "Rear-end-safety test: sanity check - the front vehicle was actually observed stopped for the red light at some point during the run");
+
+    parkVehicleFarAway(front);
+    parkVehicleFarAway(back);
+    return pass;
+}
+
+// Bounded end-to-end smoke test exercising all six traffic-system
+// phases together, in one continuous run against the real map: Phase 0
+// (intersection/crosswalk detection), Phase 1 (pedestrian crosswalk
+// awareness), Phase 2 (vehicle crosswalk yielding), Phase 3 (traffic
+// lights), Phase 4 (intersection occupancy/right-of-way), and Phase 5
+// (intelligent vehicle routing). Deliberately not a substitute for any
+// phase's own focused tests elsewhere in this file - this only confirms
+// all six still produce real, observable activity *simultaneously*,
+// without interfering with each other, within one bounded run.
+bool testSixPhaseEndToEndSmoke(GameManager& game) {
+    bool pass = true;
+
+    // Phase 0: intersections/crosswalks were actually detected on the real map.
+    pass &= check(!game.getIntersections().empty(), "Smoke test (Phase 0): at least one real intersection was detected");
+    pass &= check(!game.getCrosswalks().empty(), "Smoke test (Phase 0): at least one real crosswalk was detected");
+
+    CarManager* carManager = game.getCarManager();
+    PedestrianManager* pedManager = game.getPedestrianManager();
+    pass &= check(carManager != nullptr && pedManager != nullptr, "Smoke test: car and pedestrian managers exist");
+    if (!carManager || !pedManager)
+        return pass;
+
+    const auto& crosswalks = game.getCrosswalks();
+    const auto& roads = game.getRoads();
+    const auto& intersections = game.getIntersections();
+    const auto& controlledLights = game.getIntersectionHasTrafficLight();
+    const auto& managed = game.getIntersectionManaged();
+
+    // Phase 2 setup: a pedestrian placed directly on a known crosswalk
+    // (position alone is enough for occupancy - see
+    // PedestrianManager::getCrosswalkOccupancy), with a test vehicle
+    // approaching that same crosswalk's road.
+    Vehicle* yieldingVehicle = nullptr;
+    pass &= check(!crosswalks.empty() && crosswalks[0].roadIndex < roads.size(),
+        "Smoke test: crosswalk 0 and its road are resolvable");
+    if (!crosswalks.empty() && crosswalks[0].roadIndex < roads.size()) {
+        const Crosswalk& cw = crosswalks[0];
+        const RoadSegment& road = roads[cw.roadIndex];
+        sf::Vector2f cwCenter(cw.bounds.left + cw.bounds.width / 2.f, cw.bounds.top + cw.bounds.height / 2.f);
+        pedManager->spawnPedestrian(cwCenter);
+
+        sf::Vector2f dirVec(0.f, 0.f);
+        if (road.direction == "up") dirVec = { 0.f, -1.f };
+        else if (road.direction == "down") dirVec = { 0.f, 1.f };
+        else if (road.direction == "left") dirVec = { -1.f, 0.f };
+        else if (road.direction == "right") dirVec = { 1.f, 0.f };
+        sf::Vector2f startPos = cwCenter - dirVec * 80.f;
+        yieldingVehicle = carManager->spawnVehicleForTesting(cw.roadIndex, 0, startPos, road.direction);
+        pass &= check(yieldingVehicle != nullptr, "Smoke test: Phase 2 test vehicle spawned successfully");
+    }
+
+    // Phase 3 setup: a test vehicle approaching a controlled
+    // intersection. Deterministically waits for that approach's light
+    // to actually be Red first (same bounded, re-checked-every-frame
+    // pattern as the dedicated Route-safety/Rear-end-safety tests above)
+    // rather than hoping the 800-frame run below happens to catch a red
+    // phase by luck.
+    std::size_t controlledIdx = intersections.size();
+    std::size_t controlledRoadIdx = roads.size();
+    for (std::size_t i = 0; i < intersections.size() && i < controlledLights.size(); ++i) {
+        if (!controlledLights[i]) continue;
+        for (std::size_t r : intersections[i].approachRoadIndices) {
+            if (r < roads.size()) { controlledIdx = i; controlledRoadIdx = r; break; }
+        }
+        if (controlledIdx < intersections.size()) break;
+    }
+    pass &= check(controlledIdx < intersections.size(), "Smoke test: at least one controlled intersection with an approach road exists");
+    Vehicle* lightVehicle = nullptr;
+    if (controlledRoadIdx < roads.size()) {
+        const RoadSegment& road = roads[controlledRoadIdx];
+
+        bool controlledBecameRed = false;
+        for (int s = 0; s < 250 && !controlledBecameRed; ++s) {
+            game.advanceSimulationForTesting(0.1f, 1);
+            auto it = game.getTrafficLights().find(controlledIdx);
+            if (it != game.getTrafficLights().end() && it->second.getStateForDirection(road.direction) == SignalState::Red)
+                controlledBecameRed = true;
+        }
+        pass &= check(controlledBecameRed, "Smoke test: the Phase 3 approach's light reaches Red within one cycle");
+
+        sf::Vector2f center = intersections[controlledIdx].center;
+        sf::Vector2f dirVec(0.f, 0.f);
+        if (road.direction == "up") dirVec = { 0.f, -1.f };
+        else if (road.direction == "down") dirVec = { 0.f, 1.f };
+        else if (road.direction == "left") dirVec = { -1.f, 0.f };
+        else if (road.direction == "right") dirVec = { 1.f, 0.f };
+        sf::Vector2f startPos = center - dirVec * 90.f;
+        lightVehicle = carManager->spawnVehicleForTesting(controlledRoadIdx, 0, startPos, road.direction);
+        pass &= check(lightVehicle != nullptr, "Smoke test: Phase 3 test vehicle spawned successfully");
+    }
+
+    // Phase 5 setup: an explicit destination on a different road,
+    // reachable within a modest straight-line radius - same technique as
+    // Route-completion test.
+    const RoadGraph& graph = game.getRoadGraph();
+    Router& router = game.getRouter();
+    Vehicle* routedVehicle = nullptr;
+    std::size_t routedDestRoadIdx = roads.size();
+    if (!roads.empty()) {
+        std::size_t startRoadIdx = 0;
+        std::string startDir = RoadAwareness::actualLaneDirection(roads[startRoadIdx], 0);
+        sf::Vector2f startPos = roads[startRoadIdx].getLaneEdge(0, true);
+        routedVehicle = carManager->spawnVehicleForTesting(startRoadIdx, 0, startPos, startDir);
+        pass &= check(routedVehicle != nullptr, "Smoke test: Phase 5 test vehicle spawned successfully");
+        if (routedVehicle) {
+            std::size_t startNode = graph.findNode(startRoadIdx, startDir);
+            sf::Vector2f startPoint = (startNode != RoadGraph::npos) ? graph.node(startNode).exitPoint : startPos;
+            constexpr float kMaxDestDistSq = 2000.f * 2000.f;
+            for (std::size_t candidate = 0; candidate < graph.nodeCount() && startNode != RoadGraph::npos; ++candidate) {
+                if (candidate == startNode || graph.node(candidate).roadIndex == startRoadIdx)
+                    continue;
+                sf::Vector2f d = graph.node(candidate).exitPoint - startPoint;
+                if (d.x * d.x + d.y * d.y > kMaxDestDistSq)
+                    continue;
+                if (!router.findRoute(graph, startNode, candidate).empty()) {
+                    routedVehicle->setDestinationNode(candidate);
+                    routedDestRoadIdx = graph.node(candidate).roadIndex;
+                    break;
+                }
+            }
+            pass &= check(routedDestRoadIdx < roads.size(), "Smoke test: a reachable Phase 5 destination exists on the real map");
+        }
+    }
+
+    // One continuous, bounded run - 800 frames (80 simulated seconds) -
+    // sampling evidence of all six phases as it goes, rather than six
+    // separate sequential runs.
+    bool pedestrianEverCrossed = false;   // Phase 1 (any real ambient pedestrian)
+    bool vehicleEverYielded = false;      // Phase 2
+    bool vehicleEverStoppedForRed = false; // Phase 3
+    bool intersectionEverHadActivity = false; // Phase 4
+    bool routedVehicleMadeProgress = false;   // Phase 5
+
+    for (int s = 0; s < 800; ++s) {
+        game.advanceSimulationForTesting(0.1f, 1);
+
+        if (!pedestrianEverCrossed) {
+            for (const auto& ped : pedManager->getPedestrians()) {
+                if (ped->getNavState() == PedestrianNavState::Crossing) {
+                    pedestrianEverCrossed = true;
+                    break;
+                }
+            }
+        }
+        if (yieldingVehicle && yieldingVehicle->isYieldingForCrosswalk())
+            vehicleEverYielded = true;
+        if (lightVehicle && lightVehicle->isStoppedForRedLight())
+            vehicleEverStoppedForRed = true;
+        if (!intersectionEverHadActivity && (s % 20 == 0)) {
+            IntersectionManager& mgr = game.getIntersectionManager();
+            for (std::size_t i = 0; i < intersections.size() && i < managed.size(); ++i) {
+                if (!managed[i]) continue;
+                if (mgr.getOccupantCount(i) > 0 || mgr.getQueueLength(i, intersections[i].center) > 0) {
+                    intersectionEverHadActivity = true;
+                    break;
+                }
+            }
+        }
+        if (routedVehicle && routedDestRoadIdx < roads.size() &&
+            routedVehicle->getCurrentRoad() != (roads.empty() ? nullptr : &roads[0]))
+            routedVehicleMadeProgress = true;
+    }
+
+    pass &= check(pedestrianEverCrossed, "Smoke test (Phase 1): at least one real ambient pedestrian reached Crossing state during the run");
+    pass &= check(vehicleEverYielded, "Smoke test (Phase 2): the deterministic vehicle yielded for the occupied crosswalk at some point");
+    pass &= check(vehicleEverStoppedForRed, "Smoke test (Phase 3): the deterministic vehicle reported stopped for a red light at some point");
+    pass &= check(intersectionEverHadActivity, "Smoke test (Phase 4): at least one of the 329 managed intersections showed occupancy or queue activity at some point");
+    pass &= check(routedVehicleMadeProgress, "Smoke test (Phase 5): the routed vehicle actually left its starting road while following its route");
+
+    if (yieldingVehicle) parkVehicleFarAway(yieldingVehicle);
+    if (lightVehicle) parkVehicleFarAway(lightVehicle);
+    if (routedVehicle) parkVehicleFarAway(routedVehicle);
+    return pass;
+}
+
 // Phase 3 (traffic lights): explicitly verifies that a world restart
 // resets every controlled intersection's TrafficLightController back to
 // its initial phase/timer, rather than a stale mid-cycle phase surviving
@@ -2992,6 +3263,10 @@ int main(int argc, char** argv) {
         if (!testRouteFollowingObeysRedLight(game))
             pass = false;
         if (!testVehicleRouteClearedOnPoolRecycle(game))
+            pass = false;
+        if (!testFastApproachingVehicleStillBrakesForStoppedVehicle(game))
+            pass = false;
+        if (!testSixPhaseEndToEndSmoke(game))
             pass = false;
 
         // Must run last: performs a real restart, invalidating every
