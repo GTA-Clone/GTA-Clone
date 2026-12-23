@@ -240,19 +240,32 @@ void CarManager::updateImpl(float dt, const std::vector<std::vector<sf::Vector2f
         for (auto* other : nearby) {
             if (other == &vehicle) continue;
             if (other->hasDriver()) continue;
-            // Phase 5 pre-merge review: a vehicle deliberately, legitimately
-            // stationary for a tracked reason (red light, a pedestrian, a
-            // fair intersection queue) is not a collision risk to brake
-            // for - it's simply parked at a stop line. Without this
-            // exemption, two vehicles that legitimately queue at the same
-            // stop line close enough together (exactly what routed
-            // traffic converging on the same destination now does, far
-            // more than the pre-Phase-5 random wander ever did) would
-            // permanently re-trigger this 1-second stop on each other
-            // every single frame, forever - neither ever reaching its own
-            // red-light/crosswalk/intersection check again to notice the
-            // hazard has actually cleared.
-            if (other->isStoppedForRedLight() || other->isYieldingForCrosswalk() || other->isWaitingForIntersection())
+            // Phase 5 finalization review: narrowed from the original
+            // pre-merge-review fix, which exempted 'other' from collision
+            // consideration whenever it was stopped for a tracked reason,
+            // unconditionally. That version left a real safety gap: a
+            // *fast-approaching* vehicle (one that isn't itself governed
+            // by the same red light/crosswalk/queue - e.g. a different
+            // direction, or simply too close already for its own
+            // lookahead check to have caught it) would no longer brake
+            // for a legitimately-stopped vehicle ahead at all, risking a
+            // rear-end sprite overlap instead of a deadlock.
+            //
+            // Requiring 'vehicle' itself to already be essentially
+            // stationary (well below cruise speed) keeps the fix scoped
+            // to exactly the deadlock it was written for - two vehicles
+            // that are *both* already stopped, immediately adjacent,
+            // endlessly re-triggering this stop on each other and never
+            // reaching their own hazard checks again to notice the light
+            // has turned green or the queue has cleared. Any vehicle
+            // still actually closing the distance (speed at or above this
+            // threshold) is never exempted, so it always still brakes via
+            // the unconditional check below, exactly as before this fix
+            // existed - this is what a rear-end-collision test now
+            // verifies directly (see RegressionTests.cpp).
+            constexpr float kAlreadyStoppedSpeedThreshold = 5.f;
+            if (vehicle.getSpeed() < kAlreadyStoppedSpeedThreshold &&
+                (other->isStoppedForRedLight() || other->isYieldingForCrosswalk() || other->isWaitingForIntersection()))
                 continue;
 
             if (myBounds.intersects(other->getSprite().getGlobalBounds())) {
