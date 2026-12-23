@@ -40,7 +40,13 @@ bool IntersectionManager::isAxisConflicting(const std::string& a, const std::str
     return aVertical != bVertical;
 }
 
-bool IntersectionManager::hasConflictingOccupant(const State& state, const std::string& roadDirection) const {
+bool IntersectionManager::hasConflictingOccupant(const State& state, const Vehicle* requester, const std::string& roadDirection) const {
+    // A turning requester's own path through the box is unpredictable
+    // relative to the simple axis model, so treat it as conflicting with
+    // every occupant/granted vehicle unconditionally (see this class's
+    // declaration comment).
+    bool requesterConflictsWithAll = requester && requester->isInTurn();
+
     // Also checks 'granted' (vehicles already let through but not yet
     // physically inside the box), not just live occupants - without
     // this, several conflicting vehicles that all request entry in the
@@ -51,11 +57,22 @@ bool IntersectionManager::hasConflictingOccupant(const State& state, const std::
     // let through and actually arriving (see requestEntry/recordOccupant),
     // so checking it here closes that gap for free.
     for (const Vehicle* occupant : state.occupantsThisFrame) {
-        if (isAxisConflicting(occupant->getDirection(), roadDirection))
+        if (requesterConflictsWithAll || occupant->isInTurn() || isAxisConflicting(occupant->getDirection(), roadDirection))
             return true;
     }
     for (const Vehicle* grantedVehicle : state.granted) {
-        if (isAxisConflicting(grantedVehicle->getDirection(), roadDirection))
+        // See this class's declaration comment: a granted vehicle that's
+        // currently stopped for a red light or a pedestrian elsewhere
+        // isn't making progress toward the box, so it shouldn't block a
+        // conflicting vehicle indefinitely just because it hasn't arrived
+        // yet. A freshly-granted vehicle (this same frame) can never be
+        // externally blocked already - if it were, it would have been
+        // stopped by one of those two checks earlier in the same gate
+        // chain, before ever reaching the intersection-entry check - so
+        // this adds no new same-frame race.
+        if (grantedVehicle->isStoppedForRedLight() || grantedVehicle->isYieldingForCrosswalk())
+            continue;
+        if (requesterConflictsWithAll || grantedVehicle->isInTurn() || isAxisConflicting(grantedVehicle->getDirection(), roadDirection))
             return true;
     }
     return false;
@@ -86,7 +103,7 @@ bool IntersectionManager::requestEntry(std::size_t index, Vehicle* v, const std:
     bool inQueue = std::find(state.queue.begin(), state.queue.end(), v) != state.queue.end();
     bool isFront = inQueue && state.queue.front() == v;
 
-    if (!hasConflictingOccupant(state, roadDirection) && (state.queue.empty() || isFront)) {
+    if (!hasConflictingOccupant(state, v, roadDirection) && (state.queue.empty() || isFront)) {
         if (isFront)
             state.queue.pop_front();
         state.granted.push_back(v);

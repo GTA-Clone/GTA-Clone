@@ -40,6 +40,32 @@ class Vehicle;
 //      or a pedestrian elsewhere) can never cause it to be bumped back
 //      behind a vehicle that queued after it was already granted.
 //
+// Two further rules refine the conflict check itself (added after a
+// focused pre-merge review of Phase 4):
+//
+//   - A granted-but-not-yet-occupying vehicle that is *currently*
+//     externally blocked (CarManager has it stopped for a red light or a
+//     pedestrian - see Vehicle::isStoppedForRedLight()/
+//     isYieldingForCrosswalk()) does not count as a conflict source for
+//     other requests. Without this, a vehicle granted right-of-way but
+//     then stuck for several seconds at a still-red light or behind a
+//     crossing pedestrian would indefinitely block every conflicting
+//     vehicle, even though it isn't making any progress toward the box.
+//     This only ever *relaxes* the check for a vehicle already past the
+//     same-frame race invariant 2 exists to prevent (a freshly-granted
+//     vehicle cannot itself be externally blocked yet - if it were,
+//     tryStopForRedLight/tryYieldForCrosswalk would have already stopped
+//     it earlier in the same gate chain, before intersection-entry is
+//     even evaluated that frame), so it introduces no new race.
+//   - Any vehicle actively turning (Vehicle::isInTurn(), moving along a
+//     fixed bezier curve with an unpredictable path through the box)
+//     conflicts with every other direction, not just the perpendicular
+//     axis - the axis model alone would otherwise, for example, let a
+//     vehicle turning left (direction already updated to its
+//     destination, e.g. "up" -> "left") be treated as not conflicting
+//     with straight-through traffic on its *original* axis (e.g. a
+//     "down" vehicle), even though their real paths cross inside the box.
+//
 // Queue/grant entries are purged of any vehicle that has been destroyed,
 // deactivated (returned to CarManager's pool and possibly reused for an
 // unrelated vehicle), or simply driven out of relevance (too far from the
@@ -93,5 +119,12 @@ private:
 
     void purge(State& state, const sf::Vector2f& center);
     static bool isAxisConflicting(const std::string& a, const std::string& b);
-    bool hasConflictingOccupant(const State& state, const std::string& roadDirection) const;
+    // 'requester' is the vehicle asking for entry - needed (in addition
+    // to its direction) to check isInTurn() on it too, and to identify it
+    // when skipping its own externally-blocked state doesn't apply (a
+    // vehicle is never compared against itself; this only matters for
+    // the 'granted' list, which cannot contain 'requester' at the point
+    // this is called anyway, but documented here to be explicit about
+    // what "conflicting" means).
+    bool hasConflictingOccupant(const State& state, const Vehicle* requester, const std::string& roadDirection) const;
 };
