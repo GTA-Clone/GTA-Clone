@@ -2917,28 +2917,10 @@ int main(int argc, char** argv) {
         if (CarManager* carManager = game.getCarManager())
             carManager->expandVehiclePoolForTesting(250);
 
-        // Test-only: top up the final restart's player health to its
-        // maximum (Player::setHealth clamps internally - see its
-        // declaration comment). Found via ASan: the player never takes
-        // any input in this headless run, but ambient police contact
-        // (see PoliceCar::attemptRunOverPlayer / Police's own melee
-        // check) can still occasionally chip away at it over the
-        // thousands of simulated frames the full suite now runs. If it
-        // ever reached 0, GameManager::update() would show the "wasted"
-        // screen and, 5 seconds later, silently call
-        // startGameFullscreen() again - destroying and recreating every
-        // manager (pedestrianManager, carManager, ...) mid-test. Several
-        // test functions below hold a raw Vehicle*/Pedestrian* across
-        // many advanceSimulationForTesting() calls (by design - see
-        // parkVehicleFarAway()'s and attemptOneCrossing's declaration
-        // comments), so an implicit reset like that turns every such
-        // pointer into a dangling one - this is exactly what ASan's
-        // heap-use-after-free report in attemptOneCrossing (ASan run,
-        // RegressionTests.cpp:325) traced back to. Topping the player's
-        // health up once here, before any such pointer is taken, removes
-        // the only source of an *implicit* mid-run reset in this binary.
-        if (Player* testPlayer = game.getPlayer())
-            testPlayer->setHealth(1000000);
+        // Test-only player-death/implicit-reset protection (see
+        // GameManager::advanceSimulationForTesting's declaration
+        // comment) now lives centrally in that function itself, called
+        // by every test below - no per-test top-up needed here anymore.
 
         // Phase 1 (pedestrian crosswalk awareness): reuses the final restart's
         // world state (roads/crosswalks/ambient pedestrian population) from

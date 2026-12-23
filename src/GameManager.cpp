@@ -1475,6 +1475,26 @@ void GameManager::advanceSimulationForTesting(float dt, int steps) {
     // Test-only: has no effect on real gameplay, which never calls this.
     m_isAwaitingTaskStart = false;
     for (int i = 0; i < steps; ++i) {
+        // Test-only: the headless test player never takes any input and
+        // has nothing to gain from real health semantics, but ambient
+        // hazards (police contact, stray fire, ...) can still occasionally
+        // chip away at it exactly as if it were really playing. If health
+        // ever reached 0, update() below shows the "wasted" screen and,
+        // after a few real-time seconds, silently calls
+        // startGameFullscreen() again - destroying and recreating every
+        // manager (pedestrianManager, carManager, ...) mid-test. Several
+        // regression tests deliberately hold a raw manager/Vehicle/
+        // Pedestrian pointer across many calls to this very function (by
+        // design - it's the only way to drive deterministic, multi-frame
+        // scenarios), so an implicit reset like that turns every such
+        // pointer into a dangling one. Topping health up on every single
+        // step (not just once per test, or once per long-running test
+        // function) is what actually closes this for good, regardless of
+        // which test is running or how long its own loop is - no test
+        // reads or asserts on player health, so this has no effect on any
+        // test's own behavior.
+        if (player)
+            player->setHealth(MaxHealth);
         update(dt);
     }
 }
