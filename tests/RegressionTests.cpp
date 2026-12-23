@@ -2190,13 +2190,16 @@ bool testIntersectionManagementPerformanceBounded(GameManager& game) {
 
     const auto& roads = carManager->getRoads();
     std::size_t spawned = 0;
+    std::vector<Vehicle*> flowVehicles;
     constexpr std::size_t kDesiredFlowVehicles = 24;
     std::size_t stride = roads.empty() ? 1 : std::max<std::size_t>(1, roads.size() / kDesiredFlowVehicles);
     for (std::size_t i = 0; i < roads.size() && spawned < kDesiredFlowVehicles; i += stride) {
         const RoadSegment& road = roads[i];
         sf::Vector2f pos(road.bounds.left + road.bounds.width / 2.f, road.bounds.top + road.bounds.height / 2.f);
-        if (carManager->spawnVehicleForTesting(i, 0, pos, road.direction))
+        if (Vehicle* v = carManager->spawnVehicleForTesting(i, 0, pos, road.direction)) {
             ++spawned;
+            flowVehicles.push_back(v);
+        }
     }
     pass &= check(spawned > 0, "Performance/flow test: at least one flow-check vehicle spawned across real roads");
 
@@ -2225,6 +2228,368 @@ bool testIntersectionManagementPerformanceBounded(GameManager& game) {
             "Performance/flow test: not every active vehicle is stuck waiting for an intersection after a sustained run (waiting "
             + std::to_string(waitingCount) + "/" + std::to_string(activeCount) + ")");
     }
+
+    // Unlike every other test in this file's Phase 4 section, this one's
+    // spawned test vehicles were never parked far away afterward - left
+    // sitting on/near real roads (including, by construction, some of
+    // the very first few, since the stride-based spawn loop above always
+    // starts at road index 0), they went on to silently contaminate the
+    // Phase 5 tests that run after this one, via the ordinary nearby-
+    // vehicle collision-avoidance check (not a product bug - a genuine
+    // test-isolation gap, same class of issue as the Phase 4 pre-merge
+    // review's exit-lane-blocked test originally had).
+    for (Vehicle* v : flowVehicles)
+        parkVehicleFarAway(v);
+    return pass;
+}
+
+// Phase 5 (intelligent vehicle routing): without any destination ever
+// explicitly assigned, a vehicle approaching its first decision point
+// still ends up with one automatically - preserving ambient traffic's
+// pre-Phase-5 "always driving somewhere" feel (see
+// CarManager::tryFollowRoute's declaration comment), just now steered
+// by a shortest path instead of a fully random walk.
+bool testAmbientVehicleGetsRandomDestination(GameManager& game) {
+    bool pass = true;
+    CarManager* carManager = game.getCarManager();
+    pass &= check(carManager != nullptr, "Ambient-destination test: car manager exists");
+    if (!carManager)
+        return pass;
+    const auto& roads = carManager->getRoads();
+    pass &= check(!roads.empty(), "Ambient-destination test: real map has roads");
+    if (roads.empty())
+        return pass;
+
+    sf::Vector2f startPos = roads[0].getLaneEdge(0, true);
+    // See Route-completion test's comment on why this matters.
+    game.setGameViewSizeForTesting({ 6000.f, 6000.f });
+    game.setGameViewCenterForTesting(startPos);
+
+    Vehicle* vehicle = carManager->spawnVehicleForTesting(0, 0, startPos,
+        RoadAwareness::actualLaneDirection(roads[0], 0));
+    pass &= check(vehicle != nullptr, "Ambient-destination test: test vehicle spawned successfully");
+    if (!vehicle)
+        return pass;
+    pass &= check(!vehicle->hasDestination(), "Ambient-destination test: sanity check - a freshly spawned vehicle has no destination yet");
+
+    // spawnVehicleForTesting() deliberately never marks a vehicle as
+    // ambient traffic (see Vehicle::isAmbientTraffic's declaration
+    // comment - every other Phase 1-4 test in this file depends on its
+    // test vehicles *not* being auto-routed), so this test marks it
+    // explicitly to exercise the same automatic-destination-assignment
+    // path real ambient traffic gets from CarManager::spawnVehicleOffScreen.
+    vehicle->setAmbientTraffic(true);
+
+    bool gotDestination = false;
+    for (int s = 0; s < 600 && !gotDestination; ++s) {
+        game.advanceSimulationForTesting(0.1f, 1);
+        if (vehicle->hasDestination())
+            gotDestination = true;
+    }
+    pass &= check(gotDestination,
+        "Ambient-destination test: the vehicle is automatically given a random, reachable destination once it reaches a decision point");
+
+    parkVehicleFarAway(vehicle);
+    return pass;
+}
+
+// Phase 5: a vehicle given an explicit, reachable destination actually
+// gets there - the real end-to-end behavior every other Phase 5 unit
+// test (RoadGraphTests.cpp, RouterTests.cpp) only verifies the
+// individual pieces of. The destination is chosen close enough (within
+// 2000px straight-line) to keep the bound below generous but not
+// excessive, consistent with this file's existing "generous, not tight"
+// performance-bound philosophy.
+bool testVehicleFollowsRouteToDestination(GameManager& game) {
+    bool pass = true;
+    CarManager* carManager = game.getCarManager();
+    pass &= check(carManager != nullptr, "Route-completion test: car manager exists");
+    if (!carManager)
+        return pass;
+    const auto& roads = carManager->getRoads();
+    pass &= check(!roads.empty(), "Route-completion test: real map has roads");
+    if (roads.empty())
+        return pass;
+
+    const RoadGraph& graph = game.getRoadGraph();
+    Router& router = game.getRouter();
+
+    std::size_t startRoadIdx = 0;
+    const RoadSegment& startRoad = roads[startRoadIdx];
+    std::string startDir = RoadAwareness::actualLaneDirection(startRoad, 0);
+    sf::Vector2f startPos = startRoad.getLaneEdge(0, true);
+
+    // Keep the whole 2000px-radius destination search area (see
+    // kMaxDestDistSq below) on-screen for the entire run - otherwise
+    // CarManager's own stuck-vehicle safety valve (updateImpl's
+    // top-of-loop check) could flag this vehicle destroyed during a
+    // single unlucky frame (e.g. the exact frame it stops for a red
+    // light, before that frame's gate has set the flag that would
+    // otherwise exempt it) and, finding it off-screen, silently recycle
+    // it out from under this test - exactly the same test-isolation
+    // hazard already documented on Safe-clearing/Route-safety's use of
+    // setGameViewSizeForTesting.
+    game.setGameViewSizeForTesting({ 6000.f, 6000.f });
+    game.setGameViewCenterForTesting(startPos);
+
+    Vehicle* vehicle = carManager->spawnVehicleForTesting(startRoadIdx, 0, startPos, startDir);
+    pass &= check(vehicle != nullptr, "Route-completion test: test vehicle spawned successfully");
+    if (!vehicle)
+        return pass;
+
+    std::size_t startNode = graph.findNode(startRoadIdx, startDir);
+    pass &= check(startNode != RoadGraph::npos, "Route-completion test: the start position resolves to a graph node");
+    if (startNode == RoadGraph::npos) {
+        parkVehicleFarAway(vehicle);
+        return pass;
+    }
+
+    sf::Vector2f startPoint = graph.node(startNode).exitPoint;
+    std::size_t destNode = RoadGraph::npos;
+    std::size_t destRoadIdx = 0;
+    constexpr float kMaxDestDistSq = 2000.f * 2000.f;
+    for (std::size_t candidate = 0; candidate < graph.nodeCount(); ++candidate) {
+        if (candidate == startNode || graph.node(candidate).roadIndex == startRoadIdx)
+            continue;
+        sf::Vector2f d = graph.node(candidate).exitPoint - startPoint;
+        if (d.x * d.x + d.y * d.y > kMaxDestDistSq)
+            continue;
+        if (!router.findRoute(graph, startNode, candidate).empty()) {
+            destNode = candidate;
+            destRoadIdx = graph.node(candidate).roadIndex;
+            break;
+        }
+    }
+    pass &= check(destNode != RoadGraph::npos, "Route-completion test: a reasonably nearby, reachable destination exists on the real map");
+    if (destNode == RoadGraph::npos) {
+        parkVehicleFarAway(vehicle);
+        return pass;
+    }
+
+    vehicle->setDestinationNode(destNode);
+
+    // Generous bound: a legitimate route can cross a controlled
+    // intersection and need to wait out close to a full light cycle
+    // (worst case well under 20s), possibly more than once - 1500 frames
+    // (150 simulated seconds) comfortably covers that without the bound
+    // itself becoming the limiting factor, consistent with this file's
+    // "generous, not tight" performance-bound philosophy elsewhere.
+    bool arrived = false;
+    for (int s = 0; s < 1500 && !arrived; ++s) {
+        game.advanceSimulationForTesting(0.1f, 1);
+        if (vehicle->getCurrentRoad() == &roads[destRoadIdx])
+            arrived = true;
+    }
+    pass &= check(arrived, "Route-completion test: the vehicle actually reaches its assigned destination road within a generous frame bound");
+
+    parkVehicleFarAway(vehicle);
+    return pass;
+}
+
+// Phase 5: a deliberately invalid planned next step (route.front()
+// pointing somewhere the vehicle's actual current lane/position can't
+// legally or physically reach - see tryExecuteTurnOnto) must not freeze
+// the vehicle forever. CarManager::tryFollowRoute recalculates once
+// toward the same destination and, failing that, falls back to the
+// pre-Phase-5 random turn selection - this checks the vehicle actually
+// ends up on a *different* road (the only way either recovery path can
+// succeed), not just that it's still cruising toward a dead end.
+bool testRouteRecoversFromInvalidPlannedTurn(GameManager& game) {
+    bool pass = true;
+    CarManager* carManager = game.getCarManager();
+    pass &= check(carManager != nullptr, "Invalid-route test: car manager exists");
+    if (!carManager)
+        return pass;
+    const auto& roads = carManager->getRoads();
+    const RoadGraph& graph = game.getRoadGraph();
+    pass &= check(!roads.empty() && graph.nodeCount() > 1, "Invalid-route test: real map has roads and graph nodes");
+    if (roads.empty() || graph.nodeCount() < 2)
+        return pass;
+
+    sf::Vector2f startPos = roads[0].getLaneEdge(0, true);
+    // See Route-completion test's comment on why this matters - keeps
+    // CarManager's stuck-vehicle safety valve from silently recycling
+    // this vehicle out from under the test if it's ever off-screen on
+    // the exact frame that check runs.
+    game.setGameViewSizeForTesting({ 6000.f, 6000.f });
+    game.setGameViewCenterForTesting(startPos);
+
+    Vehicle* vehicle = carManager->spawnVehicleForTesting(0, 0, startPos,
+        RoadAwareness::actualLaneDirection(roads[0], 0));
+    pass &= check(vehicle != nullptr, "Invalid-route test: test vehicle spawned successfully");
+    if (!vehicle)
+        return pass;
+
+    std::size_t destinationCandidate = RoadGraph::npos;
+    std::size_t bogusNode = RoadGraph::npos;
+    for (std::size_t n = 0; n < graph.nodeCount(); ++n) {
+        if (graph.node(n).roadIndex == 0)
+            continue;
+        if (destinationCandidate == RoadGraph::npos)
+            destinationCandidate = n;
+        else if (bogusNode == RoadGraph::npos) {
+            bogusNode = n;
+            break;
+        }
+    }
+    pass &= check(destinationCandidate != RoadGraph::npos && bogusNode != RoadGraph::npos,
+        "Invalid-route test: at least two other nodes exist to use as a destination and a bogus next step");
+    if (destinationCandidate == RoadGraph::npos || bogusNode == RoadGraph::npos) {
+        parkVehicleFarAway(vehicle);
+        return pass;
+    }
+
+    // A single-element "route" straight to an unrelated node, from a
+    // road (0) the vehicle isn't even on a matching lane/position for -
+    // tryExecuteTurnOnto's real geometry check must reject this, exactly
+    // the "planned turn became invalid" scenario.
+    vehicle->setDestinationNode(destinationCandidate);
+    vehicle->setRoute({ bogusNode, destinationCandidate });
+
+    bool reachedAnotherRoad = false;
+    for (int s = 0; s < 1500 && !reachedAnotherRoad; ++s) { // see Route-completion test's comment on this bound
+        game.advanceSimulationForTesting(0.1f, 1);
+        if (vehicle->getCurrentRoad() != &roads[0])
+            reachedAnotherRoad = true;
+    }
+    pass &= check(reachedAnotherRoad,
+        "Invalid-route test: despite a deliberately invalid planned turn, the vehicle still finds its way onto a different road (recalculated or fell back) rather than freezing forever");
+
+    parkVehicleFarAway(vehicle);
+    return pass;
+}
+
+// Phase 5: a vehicle actively following a route must never treat "my
+// route says go through here" as permission to bypass an existing
+// safety gate - same real-map setup as testVehicleObeysTrafficLight,
+// but with an explicit destination/route crossing the controlled
+// intersection assigned before the light is ever checked.
+bool testRouteFollowingObeysRedLight(GameManager& game) {
+    bool pass = true;
+    const auto& intersections = game.getIntersections();
+    const auto& controlled = game.getIntersectionHasTrafficLight();
+    const auto& roads = game.getRoads();
+
+    std::size_t interIdx = intersections.size();
+    for (std::size_t i = 0; i < intersections.size() && i < controlled.size(); ++i) {
+        if (controlled[i]) { interIdx = i; break; }
+    }
+    pass &= check(interIdx < intersections.size(), "Route-safety test: at least one real intersection is controlled");
+    if (interIdx >= intersections.size())
+        return pass;
+
+    std::size_t horizontalRoadIdx = roads.size();
+    for (std::size_t r : intersections[interIdx].approachRoadIndices) {
+        if (r < roads.size() && (roads[r].direction == "left" || roads[r].direction == "right")) {
+            horizontalRoadIdx = r;
+            break;
+        }
+    }
+    pass &= check(horizontalRoadIdx < roads.size(), "Route-safety test: the controlled intersection has a horizontal approach road");
+    if (horizontalRoadIdx >= roads.size())
+        return pass;
+
+    const RoadSegment& road = roads[horizontalRoadIdx];
+    sf::Vector2f dirVec = (road.direction == "right") ? sf::Vector2f(1.f, 0.f) : sf::Vector2f(-1.f, 0.f);
+    sf::Vector2f center = intersections[interIdx].center;
+
+    game.setGameViewSizeForTesting({ 4000.f, 4000.f });
+    game.setGameViewCenterForTesting(center);
+
+    const float dt = 0.1f;
+
+    bool becameRed = false;
+    for (int s = 0; s < 250 && !becameRed; ++s) {
+        game.advanceSimulationForTesting(dt, 1);
+        auto it = game.getTrafficLights().find(interIdx);
+        if (it != game.getTrafficLights().end() && it->second.getStateForDirection(road.direction) == SignalState::Red)
+            becameRed = true;
+    }
+    pass &= check(becameRed, "Route-safety test: the horizontal approach's light reaches Red within one cycle");
+    if (!becameRed)
+        return pass;
+
+    sf::Vector2f startPos = center - dirVec * 100.f;
+    CarManager* carManager = game.getCarManager();
+    pass &= check(carManager != nullptr, "Route-safety test: car manager exists");
+    if (!carManager)
+        return pass;
+    Vehicle* vehicle = carManager->spawnVehicleForTesting(horizontalRoadIdx, 0, startPos, road.direction);
+    pass &= check(vehicle != nullptr, "Route-safety test: test vehicle spawned successfully");
+    if (!vehicle)
+        return pass;
+
+    const RoadGraph& graph = game.getRoadGraph();
+    std::size_t startNode = graph.findNode(horizontalRoadIdx, road.direction);
+    std::size_t destNode = RoadGraph::npos;
+    if (startNode != RoadGraph::npos) {
+        for (std::size_t n = 0; n < graph.nodeCount(); ++n) {
+            if (graph.node(n).roadIndex == horizontalRoadIdx)
+                continue;
+            if (!game.getRouter().findRoute(graph, startNode, n).empty()) { destNode = n; break; }
+        }
+    }
+    pass &= check(destNode != RoadGraph::npos, "Route-safety test: a destination beyond the start road exists to route toward");
+    if (destNode != RoadGraph::npos)
+        vehicle->setDestinationNode(destNode);
+
+    bool stoppedForRed = false;
+    bool droveThroughWhileRed = false;
+    for (int s = 0; s < 150; ++s) {
+        auto it = game.getTrafficLights().find(interIdx);
+        bool stillRed = it != game.getTrafficLights().end() && it->second.getStateForDirection(road.direction) == SignalState::Red;
+        if (!stillRed)
+            break;
+        game.advanceSimulationForTesting(dt, 1);
+        if (vehicle->isStoppedForRedLight())
+            stoppedForRed = true;
+        sf::Vector2f toVehicle = vehicle->getPosition() - center;
+        if (toVehicle.x * dirVec.x + toVehicle.y * dirVec.y > 15.f)
+            droveThroughWhileRed = true;
+    }
+    pass &= check(stoppedForRed, "Route-safety test: a vehicle actively following a route still reports stopped for a red light on its approach");
+    pass &= check(!droveThroughWhileRed, "Route-safety test: a vehicle actively following a route never drives through the intersection while its light is red");
+
+    parkVehicleFarAway(vehicle);
+    return pass;
+}
+
+// Phase 5: VehiclePool::returnVehicle() must clear a recycled vehicle's
+// destination/route (see Vehicle::clearRoute()'s declaration comment) -
+// exercised through the real destroy-and-recycle path CarManager's own
+// cleanup loop uses (flag destroyed, move off whatever view is passed,
+// run one real update()), not by calling pool internals directly (the
+// pool is private to CarManager).
+bool testVehicleRouteClearedOnPoolRecycle(GameManager& game) {
+    bool pass = true;
+    CarManager* carManager = game.getCarManager();
+    pass &= check(carManager != nullptr, "Route-recycle test: car manager exists");
+    if (!carManager)
+        return pass;
+    const auto& roads = carManager->getRoads();
+    pass &= check(!roads.empty(), "Route-recycle test: real map has roads");
+    if (roads.empty())
+        return pass;
+
+    Vehicle* vehicle = carManager->spawnVehicleForTesting(0, 0, roads[0].getLaneEdge(0, true),
+        RoadAwareness::actualLaneDirection(roads[0], 0));
+    pass &= check(vehicle != nullptr, "Route-recycle test: test vehicle spawned successfully");
+    if (!vehicle)
+        return pass;
+
+    vehicle->setDestinationNode(0);
+    vehicle->setRoute({ 0, 1, 2 });
+    pass &= check(vehicle->hasDestination() && !vehicle->getRoute().empty(),
+        "Route-recycle test: sanity check - route state is actually set before recycling");
+
+    vehicle->setDestroyed(true);
+    vehicle->setPosition({ -100000.f, -100000.f });
+    sf::View farView(sf::FloatRect(0.f, 0.f, 500.f, 500.f)); // deliberately nowhere near the vehicle's new position
+    carManager->update(0.1f, {}, farView);
+
+    pass &= check(!vehicle->hasDestination() && vehicle->getRoute().empty(),
+        "Route-recycle test: the pooled vehicle's destination and route are both cleared once it's recycled");
+
     return pass;
 }
 
@@ -2280,6 +2645,19 @@ bool testTrafficLightsResetOnRestart(GameManager& game) {
         }
     }
 
+    // Phase 5: also populate the route cache before restarting, so the
+    // post-restart check below can't pass merely because nothing was
+    // ever cached to begin with.
+    const RoadGraph& graphBefore = game.getRoadGraph();
+    Router& routerBefore = game.getRouter();
+    std::size_t nodeCountBefore = graphBefore.nodeCount();
+    pass &= check(nodeCountBefore > 0, "Traffic-light reset test: the road graph is built before restarting");
+    if (nodeCountBefore >= 2) {
+        routerBefore.findRoute(graphBefore, 0, 1);
+        pass &= check(routerBefore.getCacheSizeForTesting() > 0,
+            "Traffic-light reset test: the route cache actually holds something before restarting");
+    }
+
     game.simulateRestartForTesting();
 
     const auto& afterLights = game.getTrafficLights();
@@ -2299,6 +2677,16 @@ bool testTrafficLightsResetOnRestart(GameManager& game) {
         "Traffic-light reset test: intersection 0's queue is empty again after restarting - no stale pre-restart vehicle survives");
     pass &= check(mgrAfter.getOccupantCount(0) == 0,
         "Traffic-light reset test: intersection 0's occupancy is also clear immediately after restarting");
+
+    // Phase 5: the road graph is rebuilt fresh (not just left as-is from
+    // the previous world) and the route cache is cleared - a cached
+    // route computed against the previous world's graph would be
+    // meaningless (and, since nodes are just indices, could even
+    // silently resolve to an unrelated node in the new graph).
+    const RoadGraph& graphAfter = game.getRoadGraph();
+    pass &= check(graphAfter.nodeCount() > 0, "Traffic-light reset test: the road graph is rebuilt (non-empty) after restarting");
+    pass &= check(game.getRouter().getCacheSizeForTesting() == 0,
+        "Traffic-light reset test: the route cache is empty again after restarting - no stale pre-restart route survives");
 
     return pass;
 }
@@ -2519,11 +2907,15 @@ int main(int argc, char** argv) {
         // spawnVehicleForTesting() and most deliberately never return their
         // vehicles to the pool (see parkVehicleFarAway()'s declaration
         // comment below), so cumulative demand across all phases already
-        // exceeds the production default; +100 keeps generous headroom for
-        // the current suite plus future growth, same reasoning the
-        // production default itself used before this capacity split.
+        // exceeds the production default; +250 (raised from +100, then
+        // +150, for Phase 5's additional test functions and the
+        // occasional run where real ambient traffic or pedestrian
+        // approach-candidate retries happen to consume more than usual)
+        // keeps generous headroom for the current suite plus future
+        // growth, same reasoning the production default itself used
+        // before this capacity split.
         if (CarManager* carManager = game.getCarManager())
-            carManager->expandVehiclePoolForTesting(100);
+            carManager->expandVehiclePoolForTesting(250);
 
         // Test-only: top up the final restart's player health to its
         // maximum (Player::setHealth clamps internally - see its
@@ -2606,6 +2998,18 @@ int main(int argc, char** argv) {
         if (!testIntersectionDoesNotGrantEntryWhenExitLaneBlocked(game))
             pass = false;
         if (!testIntersectionManagementPerformanceBounded(game))
+            pass = false;
+
+        // Phase 5 (intelligent vehicle routing).
+        if (!testAmbientVehicleGetsRandomDestination(game))
+            pass = false;
+        if (!testVehicleFollowsRouteToDestination(game))
+            pass = false;
+        if (!testRouteRecoversFromInvalidPlannedTurn(game))
+            pass = false;
+        if (!testRouteFollowingObeysRedLight(game))
+            pass = false;
+        if (!testVehicleRouteClearedOnPoolRecycle(game))
             pass = false;
 
         // Must run last: performs a real restart, invalidating every
