@@ -128,17 +128,19 @@ using json = nlohmann::json;
 CarManager::CarManager(PoliceManager& policeMgr)
     : vehicleTree(sf::FloatRect(0.f, 0.f, 4640.f, 4672.f)),
     m_policeManager(policeMgr),
-    // Raised from the original 20: regression tests across Phases 2-4
-    // each deterministically spawn a handful of test vehicles via
-    // spawnVehicleForTesting() and never return them to the pool (by
-    // design - see parkVehicleFarAway()'s declaration comment in
-    // RegressionTests.cpp), so cumulative test-vehicle demand grows with
-    // every phase added. 100 gives generous headroom for the current
-    // suite plus a similar amount of future growth, well beyond what
-    // real ambient ego traffic needs at once in normal gameplay (replaced
-    // off-screen vehicles return to the pool immediately, keeping real
-    // in-game usage far below this cap).
-    vehiclePool(100) {
+    // Kept at the original, conservative production default: real ambient
+    // ego traffic only ever needs a handful of vehicles alive at once
+    // (off-screen-replaced vehicles return to the pool immediately - see
+    // spawnVehicleOffScreen's call site in updateImpl), nowhere near a
+    // count that would need headroom beyond this. The much larger demand
+    // from the regression-test suite's cumulative, never-returned test
+    // vehicles (see parkVehicleFarAway()'s declaration comment in
+    // RegressionTests.cpp) is handled separately, via
+    // expandVehiclePoolForTesting() called once early in the test
+    // binary's main() - see VehiclePool::expandForTesting's declaration
+    // comment - rather than inflating every CarManager's production
+    // capacity to satisfy test-only demand.
+    vehiclePool(20) {
     if (!debugFont.loadFromFile("resources/Miskan.ttf")) {
         std::cerr << "Failed to load debug font for road debug text\n";
     }
@@ -600,6 +602,10 @@ Vehicle* CarManager::spawnVehicleForTesting(std::size_t roadIndex, int laneIndex
     addVehicle(car);
     vehicleTree.insert(sf::FloatRect(position.x, position.y, 1.f, 1.f), vehicles.back());
     return car;
+}
+
+void CarManager::expandVehiclePoolForTesting(size_t additionalSlots) {
+    vehiclePool.expandForTesting(additionalSlots);
 }
 
 void CarManager::spawnVehicleOffScreen(const sf::View& view) {

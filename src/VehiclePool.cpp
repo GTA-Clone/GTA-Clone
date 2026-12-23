@@ -28,3 +28,13 @@ void VehiclePool::returnVehicle(Vehicle* vehicle) {
 std::vector<std::unique_ptr<Vehicle>>& VehiclePool::getAllVehicles() {
     return pool;
 }
+
+void VehiclePool::expandForTesting(size_t additionalSlots) {
+    maxSize += additionalSlots;
+    pool.reserve(pool.size() + additionalSlots);
+    for (size_t i = 0; i < additionalSlots; ++i) {
+        auto vehicle = std::make_unique<Vehicle>();
+        vehicle->setActive(false);
+        pool.push_back(std::move(vehicle));
+    }
+}

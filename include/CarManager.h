@@ -74,6 +74,11 @@ public:
     Vehicle* spawnVehicleForTesting(std::size_t roadIndex, int laneIndex,
         const sf::Vector2f& position, const std::string& direction);
 
+    // Test-only hook: grows the underlying VehiclePool beyond its
+    // production-sized default - see VehiclePool::expandForTesting's
+    // declaration comment. 'vehiclePool' is private to this class, so
+    // tests need this thin wrapper rather than reaching in directly.
+    void expandVehiclePoolForTesting(size_t additionalSlots);
 
 private:
     // Shared implementation for both update() overloads above - the
