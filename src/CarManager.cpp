@@ -240,6 +240,20 @@ void CarManager::updateImpl(float dt, const std::vector<std::vector<sf::Vector2f
         for (auto* other : nearby) {
             if (other == &vehicle) continue;
             if (other->hasDriver()) continue;
+            // Phase 5 pre-merge review: a vehicle deliberately, legitimately
+            // stationary for a tracked reason (red light, a pedestrian, a
+            // fair intersection queue) is not a collision risk to brake
+            // for - it's simply parked at a stop line. Without this
+            // exemption, two vehicles that legitimately queue at the same
+            // stop line close enough together (exactly what routed
+            // traffic converging on the same destination now does, far
+            // more than the pre-Phase-5 random wander ever did) would
+            // permanently re-trigger this 1-second stop on each other
+            // every single frame, forever - neither ever reaching its own
+            // red-light/crosswalk/intersection check again to notice the
+            // hazard has actually cleared.
+            if (other->isStoppedForRedLight() || other->isYieldingForCrosswalk() || other->isWaitingForIntersection())
+                continue;
 
             if (myBounds.intersects(other->getSprite().getGlobalBounds())) {
                 vehicle.stopForSeconds(1.f);
