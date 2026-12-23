@@ -59,6 +59,58 @@ constexpr float kTurnRoadProjectionDistance = 40.f;
 constexpr float kIntersectionEntryLookaheadDistance = 100.f;
 constexpr float kIntersectionQueueStopSeconds = 0.3f;
 
+// Phase 4 pre-merge review: "don't block the box" - a vehicle below this
+// speed is treated as stopped/crawling rather than flowing traffic (which
+// the separate nearby-vehicle collision-avoidance check above already
+// handles once a vehicle actually closes in on it). kExitLaneCheckMargin
+// is how far past the intersection's far edge to look - just past the box
+// rather than at it, so a vehicle already most of the way through isn't
+// mistaken for blocking its own exit.
+constexpr float kExitLaneBlockedSpeedThreshold = 5.f;
+constexpr float kExitLaneCheckMargin = 30.f;
+
+// IntersectionManager only arbitrates *who* has right-of-way between
+// conflicting approaches - it has no idea whether the lane a vehicle would
+// actually drive into past the far side of the box is currently usable.
+// Without this, a vehicle could be correctly granted entry, start driving
+// into the box, and only then get caught by the nearby-vehicle
+// collision-avoidance check once close enough to whatever is stopped just
+// past the exit - potentially stopping it partway inside the box, which is
+// exactly what "don't block the box" means to prevent. Re-evaluated fresh
+// every frame (vehicleTree is rebuilt every frame) against the same
+// quadtree the collision-avoidance check already uses, so it never holds a
+// stale verdict once the exit actually clears.
+bool isExitLaneBlocked(QuadTree<Vehicle*>& vehicleTree, const Vehicle& requester,
+    const sf::Vector2f& dir, const Intersection& intersection) {
+    float halfExtent = (dir.x != 0.f) ? intersection.bounds.width / 2.f : intersection.bounds.height / 2.f;
+    sf::Vector2f exitPoint = intersection.center + dir * (halfExtent + kExitLaneCheckMargin);
+
+    sf::FloatRect area(exitPoint.x - 30.f, exitPoint.y - 30.f, 60.f, 60.f);
+    std::vector<Vehicle*> nearby;
+    vehicleTree.query(area, nearby);
+
+    for (Vehicle* other : nearby) {
+        if (other == &requester || !other->isActive() || other->isDestroyed())
+            continue;
+        // A vehicle currently waiting its own turn at some intersection's
+        // stop line (this one or another nearby one) is stopped behind
+        // that line, not stalled out in a downstream lane - without this
+        // exclusion, a tightly-spaced intersection (several approaches'
+        // queued vehicles sitting close enough together to land in each
+        // other's exit-check query box) would see every approach as
+        // permanently "exit blocked" by its queued neighbors, which would
+        // defeat fairness/no-starvation rather than genuinely protecting
+        // against blocking the box. A vehicle stopped for a red light or a
+        // pedestrian is deliberately still counted below - that *is* real
+        // downstream gridlock the entering vehicle would get stuck in.
+        if (other->isWaitingForIntersection())
+            continue;
+        if (other->getSpeed() < kExitLaneBlockedSpeedThreshold)
+            return true;
+    }
+    return false;
+}
+
 // Shared by tryYieldForCrosswalk/tryStopForRedLight: resolves the road a
 // vehicle should be evaluated against from its position, with a
 // forward-projected fallback for the mid-turn gap case documented on
@@ -500,8 +552,23 @@ bool CarManager::tryEnterIntersection(Vehicle& vehicle, const RoadNetworkContext
     if (interIdx < 0)
         return false;
 
+    const Intersection& intersection = intersectionContext.intersections[static_cast<std::size_t>(interIdx)];
     bool granted = intersectionContext.manager.requestEntry(static_cast<std::size_t>(interIdx), &vehicle,
-        vehicle.getDirection(), intersectionContext.intersections[static_cast<std::size_t>(interIdx)].center);
+        vehicle.getDirection(), intersection.center);
+
+    // Even once granted right-of-way, don't actually let it start driving
+    // into the box if it couldn't clear the exit side - see
+    // isExitLaneBlocked's declaration comment. IntersectionManager's own
+    // granted/queue state is untouched either way: requestEntry already
+    // recorded the grant, and invariant 3 (a granted vehicle stays granted
+    // until it becomes an occupant) means next frame's requestEntry call
+    // just re-confirms it for free, with no re-queueing, once this clears.
+    if (granted && isExitLaneBlocked(vehicleTree, vehicle, dir, intersection)) {
+        vehicle.setWaitingForIntersection(true);
+        vehicle.stopForSeconds(kIntersectionQueueStopSeconds);
+        return true;
+    }
+
     if (granted)
         return false; // clear to proceed - not gated
 
