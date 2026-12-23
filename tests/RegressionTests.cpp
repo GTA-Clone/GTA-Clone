@@ -1898,6 +1898,269 @@ bool testIntersectionOccupantsClearSafely(GameManager& game) {
     return pass;
 }
 
+// Pre-merge review fix: a vehicle that's been granted entry but is
+// currently stopped for a red light or a pedestrian (see
+// Vehicle::isStoppedForRedLight()/isYieldingForCrosswalk()) must not
+// count as a conflict source for a conflicting vehicle requesting entry -
+// otherwise it could block that vehicle indefinitely just because it
+// hasn't physically arrived yet. See IntersectionManager's declaration
+// comment. Covers both externally-blocked reasons the fix treats
+// identically.
+bool testIntersectionGrantedButExternallyBlockedDoesNotStarveOthers(GameManager& game) {
+    bool pass = true;
+    CarManager* carManager = game.getCarManager();
+    pass &= check(carManager != nullptr, "Externally-blocked test: car manager exists");
+    if (!carManager)
+        return pass;
+
+    sf::Vector2f center(5150.f, 4850.f);
+    // See testIntersectionPreventsSimultaneousConflictingEntry's comment
+    // on why this must stay within the distance-based staleness purge.
+    sf::Vector2f nearby(5150.f, 4900.f);
+
+    {
+        IntersectionManager mgr;
+        mgr.reset(1);
+        Vehicle* vUp = carManager->spawnVehicleForTesting(0, 0, nearby, "up");
+        Vehicle* vLeft = carManager->spawnVehicleForTesting(0, 0, nearby, "left");
+        pass &= check(vUp != nullptr && vLeft != nullptr, "Externally-blocked test: red-light scenario's test vehicles spawned successfully");
+        if (vUp && vLeft) {
+            pass &= check(mgr.requestEntry(0, vUp, "up", center),
+                "Externally-blocked test: the first vehicle is granted entry");
+            pass &= check(!mgr.requestEntry(0, vLeft, "left", center),
+                "Externally-blocked test: sanity check - a conflicting vehicle is denied while the granted vehicle is not yet externally blocked");
+
+            vUp->setStoppedForRedLight(true);
+            pass &= check(mgr.requestEntry(0, vLeft, "left", center),
+                "Externally-blocked test: the conflicting vehicle is granted once the first is stuck at a still-red light, despite the first remaining granted and not yet an occupant");
+
+            vUp->setStoppedForRedLight(false);
+            mgr.recordOccupant(0, vUp);
+            pass &= check(mgr.getOccupantCount(0) == 1,
+                "Externally-blocked test: the originally-granted vehicle still becomes an occupant normally once the light clears");
+
+            parkVehicleFarAway(vUp);
+            parkVehicleFarAway(vLeft);
+        }
+    }
+
+    {
+        IntersectionManager mgr;
+        mgr.reset(1);
+        Vehicle* vUp = carManager->spawnVehicleForTesting(0, 0, nearby, "up");
+        Vehicle* vRight = carManager->spawnVehicleForTesting(0, 0, nearby, "right");
+        pass &= check(vUp != nullptr && vRight != nullptr, "Externally-blocked test: crosswalk-yield scenario's test vehicles spawned successfully");
+        if (vUp && vRight) {
+            pass &= check(mgr.requestEntry(0, vUp, "up", center),
+                "Externally-blocked test: the first vehicle is granted entry (crosswalk-yield scenario)");
+            vUp->setYieldingForCrosswalk(true);
+            pass &= check(mgr.requestEntry(0, vRight, "right", center),
+                "Externally-blocked test: a conflicting vehicle is granted once the first is yielding for a pedestrian, despite the first remaining granted and not yet an occupant");
+
+            parkVehicleFarAway(vUp);
+            parkVehicleFarAway(vRight);
+        }
+    }
+
+    return pass;
+}
+
+// Pre-merge review fix: a vehicle actively turning (Vehicle::isInTurn())
+// has an unpredictable curved path relative to the simple two-axis
+// conflict model, so it must conflict with every other direction -
+// including, as exercised here, a same-axis vehicle the plain axis model
+// alone would otherwise wave straight through. See IntersectionManager's
+// declaration comment.
+bool testIntersectionTurningVehicleConflictsWithSameAxisTraffic(GameManager& game) {
+    bool pass = true;
+    CarManager* carManager = game.getCarManager();
+    pass &= check(carManager != nullptr, "Turning-conflict test: car manager exists");
+    if (!carManager)
+        return pass;
+
+    sf::Vector2f center(5150.f, 4850.f);
+    sf::Vector2f nearby(5150.f, 4900.f);
+
+    // Sanity baseline: two straight, non-turning, same-axis vehicles never
+    // conflict under the plain axis model - establishes that the denials
+    // below are actually caused by isInTurn(), not just two same-axis
+    // vehicles being denied for some unrelated reason.
+    {
+        IntersectionManager mgr;
+        mgr.reset(1);
+        Vehicle* vA = carManager->spawnVehicleForTesting(0, 0, nearby, "up");
+        Vehicle* vB = carManager->spawnVehicleForTesting(0, 0, nearby, "up");
+        pass &= check(vA != nullptr && vB != nullptr, "Turning-conflict test: baseline test vehicles spawned successfully");
+        if (vA && vB) {
+            mgr.recordOccupant(0, vA);
+            pass &= check(mgr.requestEntry(0, vB, "up", center),
+                "Turning-conflict test: sanity check - two straight, same-axis vehicles do not conflict");
+            parkVehicleFarAway(vA);
+            parkVehicleFarAway(vB);
+        }
+    }
+
+    // An occupant actively turning conflicts with a same-axis requester.
+    {
+        IntersectionManager mgr;
+        mgr.reset(1);
+        Vehicle* occupantTurning = carManager->spawnVehicleForTesting(0, 0, nearby, "up");
+        Vehicle* requester = carManager->spawnVehicleForTesting(0, 0, nearby, "up");
+        pass &= check(occupantTurning != nullptr && requester != nullptr,
+            "Turning-conflict test: occupant-turning scenario's test vehicles spawned successfully");
+        if (occupantTurning && requester) {
+            occupantTurning->startTurn(nearby, nearby, nearby);
+            pass &= check(occupantTurning->isInTurn(), "Turning-conflict test: the occupant is actually mid-turn");
+            mgr.recordOccupant(0, occupantTurning);
+            pass &= check(!mgr.requestEntry(0, requester, "up", center),
+                "Turning-conflict test: a same-axis requester is denied while the occupant is actively turning");
+            parkVehicleFarAway(occupantTurning);
+            parkVehicleFarAway(requester);
+        }
+    }
+
+    // A turning requester itself conflicts with a same-axis occupant too.
+    {
+        IntersectionManager mgr;
+        mgr.reset(1);
+        Vehicle* occupant = carManager->spawnVehicleForTesting(0, 0, nearby, "up");
+        Vehicle* turningRequester = carManager->spawnVehicleForTesting(0, 0, nearby, "up");
+        pass &= check(occupant != nullptr && turningRequester != nullptr,
+            "Turning-conflict test: turning-requester scenario's test vehicles spawned successfully");
+        if (occupant && turningRequester) {
+            turningRequester->startTurn(nearby, nearby, nearby);
+            pass &= check(turningRequester->isInTurn(), "Turning-conflict test: the requester is actually mid-turn");
+            mgr.recordOccupant(0, occupant);
+            pass &= check(!mgr.requestEntry(0, turningRequester, "up", center),
+                "Turning-conflict test: a turning requester is denied against a same-axis occupant");
+            parkVehicleFarAway(occupant);
+            parkVehicleFarAway(turningRequester);
+        }
+    }
+
+    return pass;
+}
+
+// Pre-merge review fix ("don't block the box"): even once granted
+// right-of-way (no conflicting occupant, empty queue), a vehicle must not
+// actually start driving into the intersection if the lane it would exit
+// into is currently occupied by a stopped vehicle - see
+// isExitLaneBlocked's declaration comment in CarManager.cpp. Uses the
+// same fully synthetic single-approach setup as
+// testIntersectionDeadlockFreedomFourWay above, with one stationary
+// vehicle pinned exactly in the exit lane.
+bool testIntersectionDoesNotGrantEntryWhenExitLaneBlocked(GameManager& game) {
+    bool pass = true;
+    CarManager* carManager = game.getCarManager();
+    pass &= check(carManager != nullptr, "Exit-lane-blocked test: car manager exists");
+    if (!carManager)
+        return pass;
+
+    // Deliberately far from the (5150, 4850)/(5150, 4900) coordinates the
+    // other Phase 4 unit tests above use: testIntersectionStaleEntriesArePurged
+    // intentionally leaves a permanently-active, never-parked "destroyed"
+    // ghost vehicle sitting at (5150, 4900) for the rest of the whole
+    // regression run (see its declaration comment) - harmless for those
+    // other tests (they only ever talk to a local IntersectionManager
+    // directly), but this test calls the real carManager->update() with a
+    // custom roadContext covering that area, which would pick the ghost
+    // up as a real, moving third vehicle and corrupt the precise
+    // frame-by-frame behavior this test checks for.
+    RoadSegment road;
+    road.bounds = sf::FloatRect(1000.f, 1000.f, 300.f, 300.f);
+    road.direction = "up";
+    road.lanes = 1;
+    std::vector<RoadSegment> roads = { road };
+    std::vector<Crosswalk> crosswalks;
+
+    QuadTree<std::size_t> roadTree(sf::FloatRect(1000.f, 800.f, 1000.f, 1000.f));
+    roadTree.insert(road.bounds, 0);
+    RoadNetworkContext roadContext{ roads, crosswalks, roadTree };
+
+    Intersection inter;
+    inter.id = 0;
+    inter.center = { 1150.f, 1150.f };
+    inter.bounds = sf::FloatRect(1130.f, 1130.f, 40.f, 40.f);
+    inter.approachRoadIndices = { 0 };
+    std::vector<Intersection> intersections = { inter };
+    std::vector<bool> managed = { true };
+
+    IntersectionManager mgr;
+    mgr.reset(1);
+    IntersectionManagementContext intersectionContext{ intersections, managed, mgr };
+
+    std::unordered_map<std::size_t, TrafficLightController> controllers; // no light here - uncontrolled intersection
+    std::vector<bool> trafficControlled = { false };
+    TrafficLightContext trafficLightContext{ intersections, trafficControlled, controllers };
+    std::vector<bool> crosswalkOccupied;
+
+    sf::Vector2f center = inter.center;
+    sf::View view(sf::FloatRect(center.x - 2000.f, center.y - 2000.f, 4000.f, 4000.f));
+
+    sf::Vector2f requesterStart = center + sf::Vector2f(0.f, 80.f); // approaching "up"
+    // Exactly the exit point CarManager::isExitLaneBlocked checks: just
+    // past the box's far edge along the approach direction (half the
+    // box's extent plus its margin - see kExitLaneCheckMargin).
+    sf::Vector2f blockerPos = center + sf::Vector2f(0.f, -(inter.bounds.height / 2.f + 30.f));
+
+    Vehicle* requester = carManager->spawnVehicleForTesting(0, 0, requesterStart, "up");
+    Vehicle* blocker = carManager->spawnVehicleForTesting(0, 0, blockerPos, "up");
+    pass &= check(requester != nullptr && blocker != nullptr, "Exit-lane-blocked test: both test vehicles spawned successfully");
+    if (!requester || !blocker)
+        return pass;
+
+    const float dt = 0.1f;
+    bool everWaitingWhileBlocked = false;
+    bool everEnteredWhileBlocked = false;
+    for (int s = 0; s < 100; ++s) { // 10 simulated seconds - the blocker never moves, so this is a steady state, not a race
+        blocker->setPosition(blockerPos);
+        blocker->stopForSeconds(1.f); // keep pinned at ~0 speed, matching a real stalled vehicle
+        // CarManager's own stuck-vehicle safety valve (updateImpl's
+        // top-of-loop check) would otherwise flag this vehicle destroyed
+        // after one frame, since it's stopped without any of the three
+        // *recognized* hazard flags set - and isExitLaneBlocked
+        // deliberately excludes destroyed vehicles (see its declaration
+        // comment), so left alone this would stop acting as a blocker
+        // after a single frame. Forcibly un-flagging it every frame keeps
+        // it a stable obstacle for the whole of this phase, same as a
+        // real vehicle genuinely idling there would need some *other*
+        // real reason (a red light, a pedestrian, its own queue) to
+        // actually stay put this long in production.
+        blocker->setDestroyed(false);
+        mgr.beginFrame();
+        carManager->update(dt, {}, view, roadContext, crosswalkOccupied, trafficLightContext, intersectionContext);
+        if (requester->isWaitingForIntersection())
+            everWaitingWhileBlocked = true;
+        if (inter.bounds.contains(requester->getPosition()))
+            everEnteredWhileBlocked = true;
+    }
+    pass &= check(everWaitingWhileBlocked,
+        "Exit-lane-blocked test: the requester is actually held back (isWaitingForIntersection) while its exit lane is blocked, despite having no conflicting occupant or queue");
+    pass &= check(!everEnteredWhileBlocked,
+        "Exit-lane-blocked test: the requester never actually enters the intersection while its exit lane remains blocked");
+
+    // Clear the exit lane and confirm the requester - already granted
+    // right-of-way the whole time (invariant 3) - proceeds and clears on
+    // its own, with no further action needed, rather than this becoming a
+    // permanent false block.
+    parkVehicleFarAway(blocker);
+    bool everEnteredAfterClearing = false;
+    bool everClearedAfterEntering = false;
+    for (int s = 0; s < 150; ++s) {
+        mgr.beginFrame();
+        carManager->update(dt, {}, view, roadContext, crosswalkOccupied, trafficLightContext, intersectionContext);
+        bool inside = inter.bounds.contains(requester->getPosition());
+        if (inside) everEnteredAfterClearing = true;
+        if (everEnteredAfterClearing && !inside) everClearedAfterEntering = true;
+    }
+    pass &= check(everEnteredAfterClearing, "Exit-lane-blocked test: the requester enters the intersection once its exit lane actually clears");
+    pass &= check(everClearedAfterEntering, "Exit-lane-blocked test: the requester also clears the intersection normally afterward");
+
+    parkVehicleFarAway(requester);
+    parkVehicleFarAway(blocker);
+    return pass;
+}
+
 // Phase 4: coarse performance guard - with 329 intersections now managed
 // (vs. 2 for traffic lights), confirms simulating a representative
 // number of frames of the full, real, ambient-population world still
@@ -1905,15 +2168,63 @@ bool testIntersectionOccupantsClearSafely(GameManager& game) {
 // timing on a shared CI-like machine is inherently noisy) - just a
 // generous upper bound that would fail loudly if this feature
 // accidentally became quadratic or worse.
+// Pre-merge review (Phase 4): the original version of this test only ran
+// 100 frames (~10 simulated seconds) with whatever the real ambient spawn
+// loop happened to produce - which, per GameManager's world-start spawn
+// loop, is a *single* vehicle at a time (off-screen-replaced ones return
+// to the pool immediately), far too sparse a population to say anything
+// meaningful about traffic flow across all 329 managed intersections.
+// Extended to (a) run substantially longer, and (b) spread a real,
+// deterministic population of test vehicles across real roads first, then
+// verify after the run that the system isn't gridlocked - a regression in
+// the conflict/queue logic (e.g. a bug that denies entry to everyone, or a
+// fairness bug that starves most directions) would show up here as
+// essentially every active vehicle still permanently
+// isWaitingForIntersection() at the end of a sustained run.
 bool testIntersectionManagementPerformanceBounded(GameManager& game) {
     bool pass = true;
+    CarManager* carManager = game.getCarManager();
+    pass &= check(carManager != nullptr, "Performance/flow test: car manager exists");
+    if (!carManager)
+        return pass;
+
+    const auto& roads = carManager->getRoads();
+    std::size_t spawned = 0;
+    constexpr std::size_t kDesiredFlowVehicles = 24;
+    std::size_t stride = roads.empty() ? 1 : std::max<std::size_t>(1, roads.size() / kDesiredFlowVehicles);
+    for (std::size_t i = 0; i < roads.size() && spawned < kDesiredFlowVehicles; i += stride) {
+        const RoadSegment& road = roads[i];
+        sf::Vector2f pos(road.bounds.left + road.bounds.width / 2.f, road.bounds.top + road.bounds.height / 2.f);
+        if (carManager->spawnVehicleForTesting(i, 0, pos, road.direction))
+            ++spawned;
+    }
+    pass &= check(spawned > 0, "Performance/flow test: at least one flow-check vehicle spawned across real roads");
+
     auto start = std::chrono::steady_clock::now();
-    game.advanceSimulationForTesting(0.1f, 100); // 10 simulated seconds of the real, full world
+    constexpr int kFrames = 600; // 60 simulated seconds - long enough to observe sustained flow, not just a brief snapshot
+    game.advanceSimulationForTesting(0.1f, kFrames);
     auto elapsed = std::chrono::steady_clock::now() - start;
     double seconds = std::chrono::duration<double>(elapsed).count();
-    pass &= check(seconds < 20.0,
-        "Performance test: 100 simulated frames of the full world (329 managed intersections) complete in well under 20s (actual: "
+    pass &= check(seconds < 90.0,
+        "Performance test: " + std::to_string(kFrames) + " simulated frames of the full world (329 managed intersections, "
+        + std::to_string(spawned) + " extra flow-check vehicles) complete in well under 90s (actual: "
         + std::to_string(seconds) + "s)");
+
+    std::size_t activeCount = 0;
+    std::size_t waitingCount = 0;
+    for (Vehicle* v : carManager->getVehicles()) {
+        if (!v->isActive() || v->isDestroyed() || v->hasDriver())
+            continue;
+        ++activeCount;
+        if (v->isWaitingForIntersection())
+            ++waitingCount;
+    }
+    pass &= check(activeCount > 0, "Performance/flow test: at least one active vehicle exists after running the full world");
+    if (activeCount > 0) {
+        pass &= check(waitingCount < activeCount,
+            "Performance/flow test: not every active vehicle is stuck waiting for an intersection after a sustained run (waiting "
+            + std::to_string(waitingCount) + "/" + std::to_string(activeCount) + ")");
+    }
     return pass;
 }
 
@@ -2201,6 +2512,19 @@ int main(int argc, char** argv) {
             std::cout << ")\n";
         }
 
+        // Test-only: grow the final restart's CarManager vehicle pool well
+        // beyond its production default (20 - see CarManager's constructor
+        // declaration comment) before any phase test below spawns a single
+        // test vehicle. Every phase test below spawns via
+        // spawnVehicleForTesting() and most deliberately never return their
+        // vehicles to the pool (see parkVehicleFarAway()'s declaration
+        // comment below), so cumulative demand across all phases already
+        // exceeds the production default; +100 keeps generous headroom for
+        // the current suite plus future growth, same reasoning the
+        // production default itself used before this capacity split.
+        if (CarManager* carManager = game.getCarManager())
+            carManager->expandVehiclePoolForTesting(100);
+
         // Phase 1 (pedestrian crosswalk awareness): reuses the final restart's
         // world state (roads/crosswalks/ambient pedestrian population) from
         // the loop above rather than restarting again.
@@ -2251,6 +2575,12 @@ int main(int argc, char** argv) {
         if (!testIntersectionDeadlockFreedomFourWay(game))
             pass = false;
         if (!testIntersectionOccupantsClearSafely(game))
+            pass = false;
+        if (!testIntersectionGrantedButExternallyBlockedDoesNotStarveOthers(game))
+            pass = false;
+        if (!testIntersectionTurningVehicleConflictsWithSameAxisTraffic(game))
+            pass = false;
+        if (!testIntersectionDoesNotGrantEntryWhenExitLaneBlocked(game))
             pass = false;
         if (!testIntersectionManagementPerformanceBounded(game))
             pass = false;
