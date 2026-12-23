@@ -461,6 +461,13 @@ void GameManager::update(float dt) {
             controller.update(dt);
         }
 
+        // Phase 4 (intersection management): clears the live occupancy
+        // snapshot for every intersection before anything this frame
+        // records or consults it (see IntersectionManager's declaration
+        // comment on why occupancy is always recomputed from scratch
+        // rather than carried over between frames).
+        intersectionManager.beginFrame();
+
         // Phase 3: per-crosswalk crossing permission - true (the default,
         // covering every crosswalk not at a controlled intersection) means
         // a pedestrian may freely start crossing; false means either its
@@ -496,7 +503,8 @@ void GameManager::update(float dt) {
                 std::vector<bool> crosswalkOccupied = pedestrianManager->getCrosswalkOccupancy(crosswalks);
                 carManager->update(dt, blockedPolygons, gameView,
                     RoadNetworkContext{ roads, crosswalks, roadQueryTree }, crosswalkOccupied,
-                    TrafficLightContext{ intersections, intersectionHasTrafficLight, trafficLights });
+                    TrafficLightContext{ intersections, intersectionHasTrafficLight, trafficLights },
+                    IntersectionManagementContext{ intersections, intersectionManaged, intersectionManager });
             }
             else {
                 carManager->update(dt, blockedPolygons, gameView);
@@ -1139,6 +1147,58 @@ void GameManager::renderIntersectionDebugOverlay(sf::RenderTarget& target) {
             target.draw(text);
         }
     }
+
+    // Phase 4: vehicles currently waiting in a fair intersection queue -
+    // same marker shape/clutter reasoning as the crosswalk-yield and
+    // red-light markers above.
+    if (carManager) {
+        const sf::Color waitColor(180, 60, 220, 230); // purple: waiting for an intersection
+        for (const auto* vehicle : carManager->getVehicles()) {
+            if (!vehicle->isActive() || !vehicle->isWaitingForIntersection())
+                continue;
+
+            sf::Vector2f pos = vehicle->getPosition();
+            sf::CircleShape marker(10.f);
+            marker.setOrigin(10.f, 10.f);
+            marker.setPosition(pos);
+            marker.setFillColor(sf::Color::Transparent);
+            marker.setOutlineColor(waitColor);
+            marker.setOutlineThickness(2.f);
+            target.draw(marker);
+
+            if (font) {
+                sf::Text text("Queued", *font, 12);
+                text.setPosition(pos.x + 12.f, pos.y - 16.f);
+                text.setFillColor(waitColor);
+                text.setOutlineColor(sf::Color::Black);
+                text.setOutlineThickness(1.f);
+                target.draw(text);
+            }
+        }
+    }
+
+    // Phase 4: occupancy/queue-length text for every intersection that
+    // currently has either, so this doesn't clutter the overlay with a
+    // "0/0" label at all 329 intersections - only the ones with live
+    // activity right now are worth looking at.
+    if (font) {
+        for (std::size_t i = 0; i < intersections.size() && i < intersectionManaged.size(); ++i) {
+            if (!intersectionManaged[i])
+                continue;
+            sf::Vector2f center = intersections[i].center;
+            std::size_t occupants = intersectionManager.getOccupantCount(i);
+            std::size_t queueLen = intersectionManager.getQueueLength(i, center);
+            if (occupants == 0 && queueLen == 0)
+                continue;
+            std::string info = "occ:" + std::to_string(occupants) + " queue:" + std::to_string(queueLen);
+            sf::Text text(info, *font, 14);
+            text.setFillColor(sf::Color(255, 180, 255));
+            text.setOutlineColor(sf::Color::Black);
+            text.setOutlineThickness(1.f);
+            text.setPosition(center.x - 30.f, center.y + 20.f);
+            target.draw(text);
+        }
+    }
 }
 
 void GameManager::loadCollisionRectsFromJSON(const std::string& filename) {
@@ -1272,6 +1332,8 @@ void GameManager::resetWorldState() {
     crosswalks.clear();
     intersectionHasTrafficLight.clear();
     trafficLights.clear();
+    intersectionManaged.clear();
+    intersectionManager.reset(0);
 }
 
 void GameManager::buildIntersections() {
@@ -1302,6 +1364,17 @@ void GameManager::buildIntersections() {
     std::cout << std::endl;
 
     buildTrafficLights();
+    buildIntersectionManagement();
+}
+
+void GameManager::buildIntersectionManagement() {
+    // Enabled broadly (every real intersection), unlike
+    // buildTrafficLights()'s deliberately small set - see
+    // IntersectionManagementContext's declaration comment. Kept as an
+    // explicit per-intersection vector (not simply "always true") so
+    // scope can be dialed back later with no further plumbing changes.
+    intersectionManaged.assign(intersections.size(), true);
+    intersectionManager.reset(intersections.size());
 }
 
 void GameManager::buildTrafficLights() {

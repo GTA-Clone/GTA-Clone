@@ -46,6 +46,13 @@ public:
     void setStoppedForRedLight(bool value) { stoppedForRedLight = value; }
     bool isStoppedForRedLight() const { return stoppedForRedLight; }
 
+    // Phase 4 (intersection management): same debug/test-observability-
+    // only purpose as the two flags above, but for "waiting in a fair
+    // queue for right-of-way at an intersection" - also never read by any
+    // movement logic.
+    void setWaitingForIntersection(bool value) { waitingForIntersection = value; }
+    bool isWaitingForIntersection() const { return waitingForIntersection; }
+
     // Phase 2 (vehicle crosswalk yielding): restores normal AI cruising
     // speed. Needed because stop()/stopForSeconds() zero 'speed' and
     // nothing on the AI path ever raises it back up on its own (unlike the
@@ -55,7 +62,19 @@ public:
     // crosswalk-yielding vehicles are deliberately exempted from that so
     // they resume in place instead of vanishing, which only works if
     // something restores their speed once the crossing clears.
-    void resumeCruising() { speed = kDefaultCruiseSpeed; }
+    //
+    // Also clears stopTimer (Phase 4 fix): the various "maybe stop" gates
+    // in CarManager::updateImpl refresh stopTimer every single frame a
+    // hazard persists (stopForSeconds(0.3f) or similar), so it can still
+    // hold a few tenths of a second left over on the exact frame the
+    // hazard clears and resumeCruising() is called. Vehicle::update()'s
+    // own "stopTimer > 0" branch unconditionally zeroes 'speed' again on
+    // every frame while that leftover time decays - and since
+    // resumeCruising() only fires once, on that one transition frame,
+    // nothing would otherwise re-raise 'speed' for however many frames
+    // the leftover stopTimer takes to reach zero, leaving the vehicle
+    // permanently frozen even though every gate agrees it should go.
+    void resumeCruising() { speed = kDefaultCruiseSpeed; stopTimer = 0.f; }
 
     float getSpeed() const override;
     int getCurrentLaneIndex() const;
@@ -124,6 +143,7 @@ private:
     bool active = false;
     bool yieldingForCrosswalk = false;
     bool stoppedForRedLight = false;
+    bool waitingForIntersection = false;
 
     const RoadSegment* previousRoad = nullptr;
     int currentLaneIndex = 0;

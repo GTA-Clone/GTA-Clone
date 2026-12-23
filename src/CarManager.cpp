@@ -54,6 +54,63 @@ constexpr float kRedLightStopSeconds = 0.3f;
 // of the turn the exact current position doesn't resolve to any road.
 constexpr float kTurnRoadProjectionDistance = 40.f;
 
+// Phase 4 (intersection management): same "generous relative to AI
+// speed" reasoning as the lookahead constants above.
+constexpr float kIntersectionEntryLookaheadDistance = 100.f;
+constexpr float kIntersectionQueueStopSeconds = 0.3f;
+
+// Phase 4 pre-merge review: "don't block the box" - a vehicle below this
+// speed is treated as stopped/crawling rather than flowing traffic (which
+// the separate nearby-vehicle collision-avoidance check above already
+// handles once a vehicle actually closes in on it). kExitLaneCheckMargin
+// is how far past the intersection's far edge to look - just past the box
+// rather than at it, so a vehicle already most of the way through isn't
+// mistaken for blocking its own exit.
+constexpr float kExitLaneBlockedSpeedThreshold = 5.f;
+constexpr float kExitLaneCheckMargin = 30.f;
+
+// IntersectionManager only arbitrates *who* has right-of-way between
+// conflicting approaches - it has no idea whether the lane a vehicle would
+// actually drive into past the far side of the box is currently usable.
+// Without this, a vehicle could be correctly granted entry, start driving
+// into the box, and only then get caught by the nearby-vehicle
+// collision-avoidance check once close enough to whatever is stopped just
+// past the exit - potentially stopping it partway inside the box, which is
+// exactly what "don't block the box" means to prevent. Re-evaluated fresh
+// every frame (vehicleTree is rebuilt every frame) against the same
+// quadtree the collision-avoidance check already uses, so it never holds a
+// stale verdict once the exit actually clears.
+bool isExitLaneBlocked(QuadTree<Vehicle*>& vehicleTree, const Vehicle& requester,
+    const sf::Vector2f& dir, const Intersection& intersection) {
+    float halfExtent = (dir.x != 0.f) ? intersection.bounds.width / 2.f : intersection.bounds.height / 2.f;
+    sf::Vector2f exitPoint = intersection.center + dir * (halfExtent + kExitLaneCheckMargin);
+
+    sf::FloatRect area(exitPoint.x - 30.f, exitPoint.y - 30.f, 60.f, 60.f);
+    std::vector<Vehicle*> nearby;
+    vehicleTree.query(area, nearby);
+
+    for (Vehicle* other : nearby) {
+        if (other == &requester || !other->isActive() || other->isDestroyed())
+            continue;
+        // A vehicle currently waiting its own turn at some intersection's
+        // stop line (this one or another nearby one) is stopped behind
+        // that line, not stalled out in a downstream lane - without this
+        // exclusion, a tightly-spaced intersection (several approaches'
+        // queued vehicles sitting close enough together to land in each
+        // other's exit-check query box) would see every approach as
+        // permanently "exit blocked" by its queued neighbors, which would
+        // defeat fairness/no-starvation rather than genuinely protecting
+        // against blocking the box. A vehicle stopped for a red light or a
+        // pedestrian is deliberately still counted below - that *is* real
+        // downstream gridlock the entering vehicle would get stuck in.
+        if (other->isWaitingForIntersection())
+            continue;
+        if (other->getSpeed() < kExitLaneBlockedSpeedThreshold)
+            return true;
+    }
+    return false;
+}
+
 // Shared by tryYieldForCrosswalk/tryStopForRedLight: resolves the road a
 // vehicle should be evaluated against from its position, with a
 // forward-projected fallback for the mid-turn gap case documented on
@@ -71,6 +128,18 @@ using json = nlohmann::json;
 CarManager::CarManager(PoliceManager& policeMgr)
     : vehicleTree(sf::FloatRect(0.f, 0.f, 4640.f, 4672.f)),
     m_policeManager(policeMgr),
+    // Kept at the original, conservative production default: real ambient
+    // ego traffic only ever needs a handful of vehicles alive at once
+    // (off-screen-replaced vehicles return to the pool immediately - see
+    // spawnVehicleOffScreen's call site in updateImpl), nowhere near a
+    // count that would need headroom beyond this. The much larger demand
+    // from the regression-test suite's cumulative, never-returned test
+    // vehicles (see parkVehicleFarAway()'s declaration comment in
+    // RegressionTests.cpp) is handled separately, via
+    // expandVehiclePoolForTesting() called once early in the test
+    // binary's main() - see VehiclePool::expandForTesting's declaration
+    // comment - rather than inflating every CarManager's production
+    // capacity to satisfy test-only demand.
     vehiclePool(20) {
     if (!debugFont.loadFromFile("resources/Miskan.ttf")) {
         std::cerr << "Failed to load debug font for road debug text\n";
@@ -105,7 +174,7 @@ QuadTree<RoadSegment>& CarManager::getRoadTree() {
 
 void CarManager::updateImpl(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons, const sf::View& view,
     const RoadNetworkContext* roadContext, const std::vector<bool>* crosswalkOccupied,
-    const TrafficLightContext* trafficLightContext)
+    const TrafficLightContext* trafficLightContext, const IntersectionManagementContext* intersectionContext)
 {
     int nextLaneIndex;
     bool turnFound;
@@ -117,6 +186,23 @@ void CarManager::updateImpl(float dt, const std::vector<std::vector<sf::Vector2f
         sf::Vector2f pos = vPtr->getPosition();
         sf::FloatRect area(pos.x - 0.5f, pos.y - 0.5f, 1.f, 1.f);
         vehicleTree.insert(area, vPtr);
+
+        // Phase 4 (intersection management): occupancy must be recorded
+        // for every active, non-player vehicle *before* any of them run
+        // their own per-vehicle AI decision this frame - a vehicle
+        // processed later in 'vehicles' order still needs to see an
+        // earlier vehicle's occupancy (and vice versa), which an
+        // interleaved single pass couldn't guarantee. Player vehicles are
+        // deliberately excluded, matching the pre-existing nearby-vehicle
+        // collision-avoidance check below, which also only ever treats
+        // AI vehicles as obstacles - see its own "other->hasDriver()"
+        // skip - so this never changes how AI reacts to the player.
+        if (intersectionContext && !vPtr->hasDriver()) {
+            for (std::size_t i = 0; i < intersectionContext->intersections.size(); ++i) {
+                if (intersectionContext->intersections[i].bounds.contains(pos))
+                    intersectionContext->manager.recordOccupant(i, vPtr);
+            }
+        }
     }
 
     for (size_t i = 0; i < vehicles.size(); ++i) {
@@ -126,15 +212,17 @@ void CarManager::updateImpl(float dt, const std::vector<std::vector<sf::Vector2f
         // First, call the vehicle's own update method.
         // This handles player input if present, or basic AI movement (like Bezier curve execution if inTurn is true for AI).
         vehicle.update(dt, blockedPolygons);
-        // Yielding/red-light-stopped vehicles are exempt: they can sit at
-        // ~0 speed for several seconds waiting out a pedestrian or a red
-        // light, which is far longer than the brief stopForSeconds(1.f)
+        // Yielding/red-light-stopped/intersection-queued vehicles are
+        // exempt: they can sit at ~0 speed for several seconds waiting
+        // out a pedestrian, a red light, or their turn in a fair queue,
+        // which is far longer than the brief stopForSeconds(1.f)
         // nearby-vehicle-collision stop below - without this exemption, a
         // vehicle that happens to scroll off the view mid-stop gets
         // silently recycled/respawned elsewhere instead of resuming once
         // the hazard clears.
         if (!vehicle.hasDriver() && vehicle.getSpeed() < 0.1f
-            && !vehicle.isYieldingForCrosswalk() && !vehicle.isStoppedForRedLight())
+            && !vehicle.isYieldingForCrosswalk() && !vehicle.isStoppedForRedLight()
+            && !vehicle.isWaitingForIntersection())
             vehicle.setDestroyed(true);
         // If a player is driving this vehicle, skip all AI decision-making and pathfinding logic.
         if (vehicle.hasDriver()) {
@@ -163,13 +251,14 @@ void CarManager::updateImpl(float dt, const std::vector<std::vector<sf::Vector2f
             continue;
         }
 
-        // Captured before either check below so both can run and freely
+        // Captured before any check below so all three can run and freely
         // update their own flags without losing track of whether the
         // vehicle was stopped for ANY reason as of last frame - needed so
         // the single resumeCruising() call at the bottom fires exactly
-        // once, on the frame neither hazard applies anymore, rather than
-        // each check needing its own copy of that bookkeeping.
-        bool wasStoppedForHazard = vehicle.isYieldingForCrosswalk() || vehicle.isStoppedForRedLight();
+        // once, on the frame none of them apply anymore, rather than each
+        // check needing its own copy of that bookkeeping.
+        bool wasStoppedForHazard = vehicle.isYieldingForCrosswalk() || vehicle.isStoppedForRedLight()
+            || vehicle.isWaitingForIntersection();
 
         if (roadContext && trafficLightContext) {
             if (tryStopForRedLight(vehicle, *roadContext, *trafficLightContext))
@@ -183,11 +272,26 @@ void CarManager::updateImpl(float dt, const std::vector<std::vector<sf::Vector2f
         }
         vehicle.setYieldingForCrosswalk(false);
 
-        // Neither hazard applies this frame: a vehicle that was actually
-        // stopped for one of them has speed pinned at 0 by the repeated
-        // stopForSeconds() calls above, with nothing else on the AI path
-        // to raise it back up, so it must be explicitly restored here or
-        // the vehicle would simply sit frozen in place forever.
+        // Phase 4 (intersection management): checked last among the
+        // three "maybe stop" gates - order doesn't change the outcome
+        // (any one of them stopping the vehicle has the same effect).
+        // Occupancy itself was already recorded for every active,
+        // non-player vehicle in the pre-pass above (before this loop, so
+        // it reflects *all* vehicles regardless of processing order, not
+        // just ones already handled this frame) - this call only ever
+        // makes the entry/queue decision for a vehicle that pre-pass
+        // found was *not* currently inside any managed intersection.
+        if (roadContext && intersectionContext) {
+            if (tryEnterIntersection(vehicle, *roadContext, *intersectionContext))
+                continue;
+        }
+        vehicle.setWaitingForIntersection(false);
+
+        // None of the three hazards apply this frame: a vehicle that was
+        // actually stopped for one of them has speed pinned at 0 by the
+        // repeated stopForSeconds() calls above, with nothing else on the
+        // AI path to raise it back up, so it must be explicitly restored
+        // here or the vehicle would simply sit frozen in place forever.
         if (wasStoppedForHazard)
             vehicle.resumeCruising();
 
@@ -318,20 +422,27 @@ void CarManager::updateImpl(float dt, const std::vector<std::vector<sf::Vector2f
 }
 
 void CarManager::update(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons, const sf::View& view) {
-    updateImpl(dt, blockedPolygons, view, nullptr, nullptr, nullptr);
+    updateImpl(dt, blockedPolygons, view, nullptr, nullptr, nullptr, nullptr);
 }
 
 void CarManager::update(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons, const sf::View& view,
     const RoadNetworkContext& roadContext, const std::vector<bool>& crosswalkOccupied)
 {
-    updateImpl(dt, blockedPolygons, view, &roadContext, &crosswalkOccupied, nullptr);
+    updateImpl(dt, blockedPolygons, view, &roadContext, &crosswalkOccupied, nullptr, nullptr);
 }
 
 void CarManager::update(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons, const sf::View& view,
     const RoadNetworkContext& roadContext, const std::vector<bool>& crosswalkOccupied,
     const TrafficLightContext& trafficLightContext)
 {
-    updateImpl(dt, blockedPolygons, view, &roadContext, &crosswalkOccupied, &trafficLightContext);
+    updateImpl(dt, blockedPolygons, view, &roadContext, &crosswalkOccupied, &trafficLightContext, nullptr);
+}
+
+void CarManager::update(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons, const sf::View& view,
+    const RoadNetworkContext& roadContext, const std::vector<bool>& crosswalkOccupied,
+    const TrafficLightContext& trafficLightContext, const IntersectionManagementContext& intersectionContext)
+{
+    updateImpl(dt, blockedPolygons, view, &roadContext, &crosswalkOccupied, &trafficLightContext, &intersectionContext);
 }
 
 bool CarManager::tryYieldForCrosswalk(Vehicle& vehicle, const RoadNetworkContext& roadContext,
@@ -408,6 +519,66 @@ bool CarManager::tryStopForRedLight(Vehicle& vehicle, const RoadNetworkContext& 
     return true;
 }
 
+bool CarManager::tryEnterIntersection(Vehicle& vehicle, const RoadNetworkContext& roadContext,
+    const IntersectionManagementContext& intersectionContext)
+{
+    // Occupancy was already recorded for this vehicle (if applicable) in
+    // updateImpl's pre-pass, before any per-vehicle AI decision ran this
+    // frame - if it's a current occupant of *any* managed intersection,
+    // it must never be gated here (IntersectionManager's invariant 1: an
+    // occupant is always free to keep driving and clear the box).
+    for (std::size_t i = 0; i < intersectionContext.intersections.size(); ++i) {
+        if (intersectionContext.intersections[i].bounds.contains(vehicle.getPosition()))
+            return false;
+    }
+
+    const RoadSegment* currentRoad = vehicle.getCurrentRoad();
+    if (!currentRoad)
+        return false;
+
+    sf::Vector2f dir = dirVecFromString(vehicle.getDirection());
+    if (dir.x == 0.f && dir.y == 0.f)
+        return false;
+
+    // Same position-based re-derivation (with the same mid-turn
+    // forward-projected fallback) as tryYieldForCrosswalk/
+    // tryStopForRedLight above.
+    int roadIdx = resolveVehicleRoadIndex(vehicle, dir, roadContext);
+    if (roadIdx < 0)
+        return false;
+
+    float distance = 0.f;
+    int interIdx = RoadAwareness::findControlledIntersectionAhead(vehicle.getPosition(), dir,
+        static_cast<std::size_t>(roadIdx), intersectionContext.intersections, intersectionContext.managed,
+        kIntersectionEntryLookaheadDistance, distance);
+    if (interIdx < 0)
+        return false;
+
+    const Intersection& intersection = intersectionContext.intersections[static_cast<std::size_t>(interIdx)];
+    bool granted = intersectionContext.manager.requestEntry(static_cast<std::size_t>(interIdx), &vehicle,
+        vehicle.getDirection(), intersection.center);
+
+    // Even once granted right-of-way, don't actually let it start driving
+    // into the box if it couldn't clear the exit side - see
+    // isExitLaneBlocked's declaration comment. IntersectionManager's own
+    // granted/queue state is untouched either way: requestEntry already
+    // recorded the grant, and invariant 3 (a granted vehicle stays granted
+    // until it becomes an occupant) means next frame's requestEntry call
+    // just re-confirms it for free, with no re-queueing, once this clears.
+    if (granted && isExitLaneBlocked(vehicleTree, vehicle, dir, intersection)) {
+        vehicle.setWaitingForIntersection(true);
+        vehicle.stopForSeconds(kIntersectionQueueStopSeconds);
+        return true;
+    }
+
+    if (granted)
+        return false; // clear to proceed - not gated
+
+    vehicle.setWaitingForIntersection(true);
+    vehicle.stopForSeconds(kIntersectionQueueStopSeconds);
+    return true;
+}
+
 Vehicle* CarManager::spawnVehicleForTesting(std::size_t roadIndex, int laneIndex,
     const sf::Vector2f& position, const std::string& direction)
 {
@@ -431,6 +602,10 @@ Vehicle* CarManager::spawnVehicleForTesting(std::size_t roadIndex, int laneIndex
     addVehicle(car);
     vehicleTree.insert(sf::FloatRect(position.x, position.y, 1.f, 1.f), vehicles.back());
     return car;
+}
+
+void CarManager::expandVehiclePoolForTesting(size_t additionalSlots) {
+    vehiclePool.expandForTesting(additionalSlots);
 }
 
 void CarManager::spawnVehicleOffScreen(const sf::View& view) {

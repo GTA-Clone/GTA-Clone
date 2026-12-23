@@ -31,6 +31,7 @@
 #include "Crosswalk.h"
 #include "RoadNetworkContext.h"
 #include "TrafficLightContext.h"
+#include "IntersectionManagementContext.h"
 #include <unordered_map>
 
 enum class GameState {
@@ -71,6 +72,7 @@ public:
     const std::vector<Intersection>& getIntersections() const { return intersections; }
     const std::vector<Crosswalk>& getCrosswalks() const { return crosswalks; }
     PedestrianManager* getPedestrianManager() const { return pedestrianManager.get(); }
+    Player* getPlayer() const { return player.get(); }
 
     // Phase 3 (traffic lights): 'intersectionHasTrafficLight' is indexed
     // the same as getIntersections(); 'trafficLights' holds one controller
@@ -79,6 +81,17 @@ public:
     // intersections/crosswalks themselves.
     const std::vector<bool>& getIntersectionHasTrafficLight() const { return intersectionHasTrafficLight; }
     const std::unordered_map<std::size_t, TrafficLightController>& getTrafficLights() const { return trafficLights; }
+
+    // Phase 4 (intersection management): 'intersectionManaged' is
+    // indexed the same as getIntersections() - see
+    // IntersectionManagementContext's declaration comment on why this is
+    // enabled far more broadly than traffic lights. 'intersectionManager'
+    // itself is exposed non-const: tests need to drive/inspect its
+    // occupancy and queue state directly (e.g. to check queue length or
+    // force a conflict), matching how CarManager/GameManager already
+    // mutate it every frame via the same reference.
+    const std::vector<bool>& getIntersectionManaged() const { return intersectionManaged; }
+    IntersectionManager& getIntersectionManager() { return intersectionManager; }
 
     bool isPositionBlocked(const sf::Vector2f& pos) const;
 
@@ -186,6 +199,15 @@ private:
     // and is rebuilt fresh on every world reset for the same stale-index
     // reasons as buildIntersections() itself.
     void buildTrafficLights();
+    // Phase 4 (intersection management): enables occupancy/right-of-way
+    // management at every real intersection (see
+    // IntersectionManagementContext's declaration comment on why this is
+    // scoped much more broadly than buildTrafficLights() above) and
+    // resets the IntersectionManager to a clean slate for this world
+    // instance. Must run after buildIntersections() for the same
+    // stale-index reasons as buildTrafficLights(), and is rebuilt fresh
+    // on every world reset.
+    void buildIntersectionManagement();
     void renderIntersectionDebugOverlay(sf::RenderTarget& target);
     void renderTrafficLights(sf::RenderTarget& target);
     void updatePressStartPosition();
@@ -243,6 +265,11 @@ private:
     // getTrafficLights()'s declaration comments.
     std::vector<bool> intersectionHasTrafficLight;
     std::unordered_map<std::size_t, TrafficLightController> trafficLights;
+
+    // Phase 4 (intersection management): see getIntersectionManaged()/
+    // getIntersectionManager()'s declaration comments.
+    std::vector<bool> intersectionManaged;
+    IntersectionManager intersectionManager;
     std::vector<std::unique_ptr<Store>> store;
     std::vector<PatrolZone>     m_patrolZones; 
     std::vector<std::unique_ptr<Present>> presents;
