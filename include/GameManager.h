@@ -72,6 +72,7 @@ public:
     const std::vector<Intersection>& getIntersections() const { return intersections; }
     const std::vector<Crosswalk>& getCrosswalks() const { return crosswalks; }
     PedestrianManager* getPedestrianManager() const { return pedestrianManager.get(); }
+    Player* getPlayer() const { return player.get(); }
 
     // Phase 3 (traffic lights): 'intersectionHasTrafficLight' is indexed
     // the same as getIntersections(); 'trafficLights' holds one controller
