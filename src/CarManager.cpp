@@ -174,7 +174,8 @@ QuadTree<RoadSegment>& CarManager::getRoadTree() {
 
 void CarManager::updateImpl(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons, const sf::View& view,
     const RoadNetworkContext* roadContext, const std::vector<bool>* crosswalkOccupied,
-    const TrafficLightContext* trafficLightContext, const IntersectionManagementContext* intersectionContext)
+    const TrafficLightContext* trafficLightContext, const IntersectionManagementContext* intersectionContext,
+    const RoutingContext* routingContext)
 {
     int nextLaneIndex;
     bool turnFound;
@@ -316,62 +317,37 @@ void CarManager::updateImpl(float dt, const std::vector<std::vector<sf::Vector2f
         const std::string currentDir = vehicle.getDirection();
         turnFound = false;
 
-        for (const RoadSegment* nextRoad : nearbyRoads) {
-            if (nextRoad == vehicle.getCurrentRoad()) {
-                rejectedRoads.emplace_back(nextRoad, "same road");
-                continue;
-            }
-
-            int nextLanes = nextRoad->lanes;
-            nextLaneIndex = rand() % std::max(1, nextLanes);
-
-            std::string actualNextDir = getActualLaneDirection(*nextRoad, nextLaneIndex);
-            if (!(isStraight(currentDir, actualNextDir) ||
-                isLeftTurn(currentDir, actualNextDir) ||
-                isRightTurn(currentDir, actualNextDir))) {
-                rejectedRoads.emplace_back(nextRoad, "invalid direction from " + currentDir + " to " + actualNextDir);
-                continue;
-            }
-
-            sf::Vector2f startEdge = nextRoad->getLaneEdge(nextLaneIndex, true);
-            sf::Vector2f endEdge = nextRoad->getLaneEdge(nextLaneIndex, false);
-            sf::Vector2f fromEdge = vehicle.getCurrentRoad()->getLaneEdge(laneIndex, false);
-
-            float distToStart = length(fromEdge, startEdge);
-            float distToEnd = length(fromEdge, endEdge);
-            bool entryAtStart = distToStart < distToEnd;
-            sf::Vector2f toEdge = nextRoad->getLaneEdge(nextLaneIndex, entryAtStart);
-
-            sf::Vector2f dirVec;
-            if (actualNextDir == "right") dirVec = { 1.f, 0.f };
-            else if (actualNextDir == "left") dirVec = { -1.f, 0.f };
-            else if (actualNextDir == "up") dirVec = { 0.f, -1.f };
-            else if (actualNextDir == "down") dirVec = { 0.f, 1.f };
-
-            forwardPoint = toEdge + dirVec * 30.f;
-            if (!nextRoad->bounds.contains(forwardPoint)) {
-                rejectedRoads.emplace_back(nextRoad, "turn lands too close to end of road");
-                continue;
-            }
-
-            if (!isDriveable(*nextRoad, toEdge, actualNextDir, 50.f)) {
-                rejectedRoads.emplace_back(nextRoad, "not driveable");
-                continue;
-            }
-
-            std::string turnType = "straight";
-            if (isLeftTurn(currentDir, actualNextDir)) turnType = "left";
-            else if (isRightTurn(currentDir, actualNextDir)) turnType = "right";
-
-            sf::Vector2f control = calcSmartControlPoint(fromEdge, toEdge, currentDir, turnType);
-
+        // Phase 5 (intelligent vehicle routing): a vehicle following an
+        // active route gets first refusal at picking its next road -
+        // specifically the one its route says to take, not a random
+        // nearby candidate. tryFollowRoute validates it with the exact
+        // same legality/geometry checks as the random loop below (via
+        // the shared tryExecuteTurnOnto helper) and handles recalculation/
+        // fallback on its own if that planned turn turns out to be
+        // invalid - see its declaration comment. Only when a vehicle has
+        // no active route at all does control fall through to today's
+        // original random selection, unchanged.
+        if (routingContext && tryFollowRoute(vehicle, *routingContext)) {
             turnFound = true;
-            vehicle.startTurn(fromEdge, control, toEdge);
-            vehicle.setDirectionVec(actualNextDir);
-            vehicle.setPreviousRoad(vehicle.getCurrentRoad());
-            vehicle.setCurrentRoad(nextRoad);
-            vehicle.setCurrentLaneIndex(nextLaneIndex);
-            break;
+        }
+
+        if (!turnFound) {
+            for (const RoadSegment* nextRoad : nearbyRoads) {
+                if (nextRoad == vehicle.getCurrentRoad()) {
+                    rejectedRoads.emplace_back(nextRoad, "same road");
+                    continue;
+                }
+
+                int nextLanes = nextRoad->lanes;
+                nextLaneIndex = rand() % std::max(1, nextLanes);
+
+                std::string rejectReason;
+                if (tryExecuteTurnOnto(vehicle, nextRoad, nextLaneIndex, &rejectReason)) {
+                    turnFound = true;
+                    break;
+                }
+                rejectedRoads.emplace_back(nextRoad, rejectReason);
+            }
         }
 
         if (!turnFound) {
@@ -443,6 +419,15 @@ void CarManager::update(float dt, const std::vector<std::vector<sf::Vector2f>>& 
     const TrafficLightContext& trafficLightContext, const IntersectionManagementContext& intersectionContext)
 {
     updateImpl(dt, blockedPolygons, view, &roadContext, &crosswalkOccupied, &trafficLightContext, &intersectionContext);
+}
+
+void CarManager::update(float dt, const std::vector<std::vector<sf::Vector2f>>& blockedPolygons, const sf::View& view,
+    const RoadNetworkContext& roadContext, const std::vector<bool>& crosswalkOccupied,
+    const TrafficLightContext& trafficLightContext, const IntersectionManagementContext& intersectionContext,
+    const RoutingContext& routingContext)
+{
+    updateImpl(dt, blockedPolygons, view, &roadContext, &crosswalkOccupied, &trafficLightContext, &intersectionContext,
+        &routingContext);
 }
 
 bool CarManager::tryYieldForCrosswalk(Vehicle& vehicle, const RoadNetworkContext& roadContext,
@@ -598,6 +583,10 @@ Vehicle* CarManager::spawnVehicleForTesting(std::size_t roadIndex, int laneIndex
     car->setDirectionVec(direction);
     car->setCurrentRoad(&roads[roadIndex]);
     car->setCurrentLaneIndex(laneIndex);
+    // Phase 5: explicit, rather than relying on it already being false -
+    // see Vehicle::isAmbientTraffic's declaration comment on why test
+    // vehicles must never be auto-routed.
+    car->setAmbientTraffic(false);
 
     addVehicle(car);
     vehicleTree.insert(sf::FloatRect(position.x, position.y, 1.f, 1.f), vehicles.back());
@@ -657,6 +646,10 @@ void CarManager::spawnVehicleOffScreen(const sf::View& view) {
         car->setDirectionVec(actualDir);
         car->setCurrentRoad(&road);
         car->setCurrentLaneIndex(laneIndex);
+        // Phase 5: only real ambient traffic gets an automatically-
+        // assigned destination - see Vehicle::isAmbientTraffic's
+        // declaration comment.
+        car->setAmbientTraffic(true);
 
         addVehicle(car);
         vehicleTree.insert(sf::FloatRect(laneCenter.x, laneCenter.y, 1.f, 1.f), vehicles.back());
@@ -735,6 +728,9 @@ void CarManager::spawnSingleVehicleOnRoad() {
     car->setDirectionVec(actualDir);
     car->setCurrentRoad(&road);
     car->setCurrentLaneIndex(laneIndex);
+    // Phase 5: only real ambient traffic gets an automatically-assigned
+    // destination - see Vehicle::isAmbientTraffic's declaration comment.
+    car->setAmbientTraffic(true);
     //addVehicle(car);
     //vehicleTree.insert(sf::FloatRect(laneCenter.x, laneCenter.y, 1.f, 1.f), &vehicles.back());
 
@@ -765,26 +761,29 @@ void CarManager::spawnSingleVehicleOnRoad() {
 }
 
 
+// Delegate to RoadAwareness's free-function equivalents (see their
+// declaration comments) - kept as thin wrappers here, rather than
+// changing every existing call site in this file, so Phase 5's RoadGraph
+// can share the exact same legal-turn rules without a second copy to
+// drift out of sync.
 bool CarManager::isRightTurn(const std::string& from, const std::string& to) {
-    return (from == "up" && to == "right") ||
-        (from == "right" && to == "down") ||
-        (from == "down" && to == "left") ||
-        (from == "left" && to == "up");
+    return RoadAwareness::isLegalRightTurn(from, to);
 }
 
 bool CarManager::isLeftTurn(const std::string& from, const std::string& to) {
-    return (from == "up" && to == "left") ||
-        (from == "left" && to == "down") ||
-        (from == "down" && to == "right") ||
-        (from == "right" && to == "up");
+    return RoadAwareness::isLegalLeftTurn(from, to);
 }
 
 bool CarManager::isStraight(const std::string& from, const std::string& to) {
-    return (from == to);
+    return RoadAwareness::isLegalStraight(from, to);
 }
 
 bool CarManager::isDriveable(const RoadSegment& road, sf::Vector2f from, const std::string& direction, float length) {
-
+    // Recomputed independently of RoadAwareness::isPathDriveable (rather
+    // than calling it and then separately recording points) purely to
+    // keep recording the same per-step debug points this method has
+    // always recorded for the F9 overlay - the pass/fail logic itself is
+    // identical to, and must stay identical to, RoadAwareness::isPathDriveable.
     const int steps = 10;
     sf::Vector2f dirVec;
     if (direction == "right")      dirVec = { 1, 0 };
@@ -840,13 +839,218 @@ sf::Vector2f CarManager::calcSmartControlPoint(const sf::Vector2f& from, const s
 
 
 std::string CarManager::getActualLaneDirection(const RoadSegment& road, int laneIndex) {
-    if (!road.is2D) return road.direction;
-    int half = road.lanes / 2;
-    if (laneIndex < half) {
-        if (road.direction == "right") return "left";
-        if (road.direction == "left") return "right";
-        if (road.direction == "up") return "down";
-        if (road.direction == "down") return "up";
+    return RoadAwareness::actualLaneDirection(road, laneIndex);
+}
+
+// Attempts to turn 'vehicle' from its current road/lane onto
+// 'nextRoad' at 'nextLaneIndex' - the exact legality (isStraight/
+// isLeftTurn/isRightTurn), geometry (the entry-edge selection), and
+// driveability (isDriveable) checks the pre-Phase-5 random turn-
+// selection loop below has always used, factored out so Phase 5's
+// route-following (tryFollowRoute) can share this one implementation
+// instead of re-deriving it - and, crucially, so route-following is
+// validated against the vehicle's *actual* current lane
+// (vehicle.getCurrentLaneIndex()) and the specific candidate lane it
+// was given, not just the road-level (roadIndex, direction) pairing
+// RoadGraph reasons about. A RoadGraph edge existing is necessary but
+// not sufficient for a turn to really be executable here - this is the
+// one place that confirms sufficiency too. Returns false, leaving
+// 'vehicle' completely untouched, if the turn isn't actually legal and
+// driveable; 'outRejectReason', if non-null, receives a short
+// human-readable reason (purely for the existing F9 debug trail the
+// random loop below already populates - route-following passes
+// nullptr, since a single specific candidate failing isn't the same
+// kind of "why did every nearby road get skipped" question that debug
+// trail exists to answer).
+bool CarManager::tryExecuteTurnOnto(Vehicle& vehicle, const RoadSegment* nextRoad, int nextLaneIndex,
+    std::string* outRejectReason)
+{
+    const RoadSegment* currentRoad = vehicle.getCurrentRoad();
+    int laneIndex = vehicle.getCurrentLaneIndex();
+    const std::string currentDir = vehicle.getDirection();
+
+    std::string actualNextDir = getActualLaneDirection(*nextRoad, nextLaneIndex);
+    if (!(isStraight(currentDir, actualNextDir) ||
+        isLeftTurn(currentDir, actualNextDir) ||
+        isRightTurn(currentDir, actualNextDir))) {
+        if (outRejectReason) *outRejectReason = "invalid direction from " + currentDir + " to " + actualNextDir;
+        return false;
     }
-    return road.direction;
+
+    sf::Vector2f startEdge = nextRoad->getLaneEdge(nextLaneIndex, true);
+    sf::Vector2f endEdge = nextRoad->getLaneEdge(nextLaneIndex, false);
+    sf::Vector2f fromEdge = currentRoad->getLaneEdge(laneIndex, false);
+
+    float distToStart = length(fromEdge, startEdge);
+    float distToEnd = length(fromEdge, endEdge);
+    bool entryAtStart = distToStart < distToEnd;
+    sf::Vector2f toEdge = nextRoad->getLaneEdge(nextLaneIndex, entryAtStart);
+
+    sf::Vector2f dirVec;
+    if (actualNextDir == "right") dirVec = { 1.f, 0.f };
+    else if (actualNextDir == "left") dirVec = { -1.f, 0.f };
+    else if (actualNextDir == "up") dirVec = { 0.f, -1.f };
+    else if (actualNextDir == "down") dirVec = { 0.f, 1.f };
+
+    forwardPoint = toEdge + dirVec * 30.f;
+    if (!nextRoad->bounds.contains(forwardPoint)) {
+        if (outRejectReason) *outRejectReason = "turn lands too close to end of road";
+        return false;
+    }
+
+    if (!isDriveable(*nextRoad, toEdge, actualNextDir, 50.f)) {
+        if (outRejectReason) *outRejectReason = "not driveable";
+        return false;
+    }
+
+    std::string turnType = "straight";
+    if (isLeftTurn(currentDir, actualNextDir)) turnType = "left";
+    else if (isRightTurn(currentDir, actualNextDir)) turnType = "right";
+
+    sf::Vector2f control = calcSmartControlPoint(fromEdge, toEdge, currentDir, turnType);
+
+    vehicle.startTurn(fromEdge, control, toEdge);
+    vehicle.setDirectionVec(actualNextDir);
+    vehicle.setPreviousRoad(currentRoad);
+    vehicle.setCurrentRoad(nextRoad);
+    vehicle.setCurrentLaneIndex(nextLaneIndex);
+    return true;
+}
+
+std::size_t CarManager::roadIndexOf(const RoadSegment* road) const {
+    if (!road || roads.empty())
+        return RoadGraph::npos;
+    return static_cast<std::size_t>(road - roads.data());
+}
+
+int CarManager::pickLaneForDirection(const RoadSegment& road, const std::string& direction) {
+    int half = road.is2D ? road.lanes / 2 : 0;
+    if (half > 0 && direction != road.direction)
+        return rand() % half; // the reverse lane-half - see RoadAwareness::actualLaneDirection
+    int forwardCount = road.lanes - half;
+    return half + rand() % std::max(1, forwardCount);
+}
+
+// Phase 5: picks a fresh, random, *reachable* destination node for
+// 'vehicle' - preserving ambient traffic's pre-Phase-5 "always driving
+// somewhere" feel, just with a shortest path instead of a fully random
+// walk. A handful of retries absorbs an unlucky pick (a destination
+// that happens to be unreachable from here) without giving up
+// immediately on routing altogether; if every retry fails, 'vehicle' is
+// simply left with no destination, and tryFollowRoute's caller falls
+// back to the pre-Phase-5 random wandering behavior for that one
+// decision - see this class's and Router's declaration comments on why
+// that's a graceful, not a broken, outcome.
+void CarManager::assignRandomDestination(Vehicle& vehicle, const RoutingContext& routingContext) {
+    const RoadGraph& graph = routingContext.graph;
+    if (graph.nodeCount() == 0)
+        return;
+
+    std::size_t currentNode = graph.findNode(roadIndexOf(vehicle.getCurrentRoad()), vehicle.getDirection());
+    if (currentNode == RoadGraph::npos)
+        return;
+
+    constexpr int kMaxDestinationAttempts = 5;
+    for (int attempt = 0; attempt < kMaxDestinationAttempts; ++attempt) {
+        std::size_t candidate = static_cast<std::size_t>(rand()) % graph.nodeCount();
+        if (candidate == currentNode)
+            continue;
+        std::vector<std::size_t> candidateRoute = routingContext.router.findRoute(graph, currentNode, candidate);
+        if (!candidateRoute.empty()) {
+            vehicle.setDestinationNode(candidate);
+            vehicle.setRoute(std::move(candidateRoute));
+            return;
+        }
+    }
+}
+
+// Phase 5: the route-following counterpart to the random turnFound loop
+// below - consulted first (see its call site), falling through to that
+// unchanged random behavior whenever 'vehicle' has no usable route,
+// rather than ever leaving it with nothing to do. Never runs ahead of,
+// or in place of, the red-light/crosswalk/intersection-management gates
+// already checked earlier in updateImpl's per-vehicle loop: by the time
+// this is reached, every one of those has already agreed 'vehicle' is
+// actually free to move this frame, and it has already been confirmed
+// to be at (within 10px of) the end of its current lane - this function
+// only ever answers "which road next", never "is it allowed to go".
+bool CarManager::tryFollowRoute(Vehicle& vehicle, const RoutingContext& routingContext) {
+    const RoadGraph& graph = routingContext.graph;
+
+    if (!vehicle.hasDestination()) {
+        // Only real ambient traffic ever gets an *automatic* destination
+        // - see Vehicle::isAmbientTraffic's declaration comment. A test
+        // vehicle (or any vehicle a caller explicitly assigned a
+        // destination to via setDestinationNode) is handled below this
+        // check regardless, via the ordinary hasDestination()==true path.
+        if (!vehicle.isAmbientTraffic())
+            return false;
+        assignRandomDestination(vehicle, routingContext);
+        if (!vehicle.hasDestination())
+            return false;
+    }
+
+    std::size_t currentNode = graph.findNode(roadIndexOf(vehicle.getCurrentRoad()), vehicle.getDirection());
+    if (currentNode == RoadGraph::npos) {
+        // Can't even place the vehicle on the graph (e.g. mid-turn
+        // geometry momentarily resolving to an unexpected direction) -
+        // nothing a route can help with right now.
+        vehicle.clearRoute();
+        return false;
+    }
+    if (currentNode == vehicle.getDestinationNode()) {
+        // Arrived. A fresh destination is picked the next time this
+        // runs (hasDestination() will be false); let this one decision
+        // fall through to the random behavior below rather than
+        // chaining a second decision into the same frame.
+        vehicle.clearRoute();
+        return false;
+    }
+
+    auto ensureRoute = [&]() -> bool {
+        if (!vehicle.getRoute().empty())
+            return true;
+        std::vector<std::size_t> newRoute = routingContext.router.findRoute(graph, currentNode, vehicle.getDestinationNode());
+        if (newRoute.empty())
+            return false;
+        vehicle.setRoute(std::move(newRoute));
+        return true;
+        };
+
+    auto attemptNextStep = [&]() -> bool {
+        std::size_t nextNode = vehicle.nextRouteNode();
+        const RoadGraph::Node& target = graph.node(nextNode);
+        const RoadSegment* nextRoad = &roads[target.roadIndex];
+        int nextLaneIndex = pickLaneForDirection(*nextRoad, target.direction);
+        return tryExecuteTurnOnto(vehicle, nextRoad, nextLaneIndex, nullptr);
+        };
+
+    if (!ensureRoute()) {
+        vehicle.clearRoute(); // this destination is unreachable from here - abandon it entirely
+        return false;
+    }
+
+    if (attemptNextStep()) {
+        vehicle.advanceRoute();
+        return true;
+    }
+
+    // The planned turn was legal and driveable at the graph's
+    // (road, direction) granularity, but invalid once checked against
+    // the vehicle's actual current lane/geometry (see
+    // tryExecuteTurnOnto) - recalculate once, fresh, toward the same
+    // destination, rather than immediately giving up on it (the
+    // "recalculate... when a planned turn becomes invalid" requirement).
+    vehicle.clearPlannedPath();
+    if (!ensureRoute() || !attemptNextStep()) {
+        // Even a fresh recompute didn't produce an executable next step -
+        // fall back to the random behavior below for this one decision
+        // (the "fall back safely" requirement) rather than retrying
+        // forever.
+        vehicle.clearRoute();
+        return false;
+    }
+
+    vehicle.advanceRoute();
+    return true;
 }

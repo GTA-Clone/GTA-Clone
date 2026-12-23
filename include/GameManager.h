@@ -32,6 +32,7 @@
 #include "RoadNetworkContext.h"
 #include "TrafficLightContext.h"
 #include "IntersectionManagementContext.h"
+#include "RoutingContext.h"
 #include <unordered_map>
 
 enum class GameState {
@@ -92,6 +93,16 @@ public:
     // mutate it every frame via the same reference.
     const std::vector<bool>& getIntersectionManaged() const { return intersectionManaged; }
     IntersectionManager& getIntersectionManager() { return intersectionManager; }
+
+    // Phase 5 (intelligent vehicle routing): 'roadGraph' is built once
+    // per world reset (buildRoadGraph(), alongside intersections/traffic
+    // lights/IntersectionManager) and never mutated afterward; 'router'
+    // is exposed non-const for the same reason intersectionManager is -
+    // its route cache is mutated every time a vehicle's route is
+    // computed or served from cache, and tests need to inspect/drive it
+    // directly (cache size/hits, forcing a specific route).
+    const RoadGraph& getRoadGraph() const { return roadGraph; }
+    Router& getRouter() { return router; }
 
     bool isPositionBlocked(const sf::Vector2f& pos) const;
 
@@ -270,6 +281,11 @@ private:
     // getIntersectionManager()'s declaration comments.
     std::vector<bool> intersectionManaged;
     IntersectionManager intersectionManager;
+
+    // Phase 5 (intelligent vehicle routing): see getRoadGraph()/
+    // getRouter()'s declaration comments.
+    RoadGraph roadGraph;
+    Router router;
     std::vector<std::unique_ptr<Store>> store;
     std::vector<PatrolZone>     m_patrolZones; 
     std::vector<std::unique_ptr<Present>> presents;
