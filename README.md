@@ -2,8 +2,8 @@
 # GTA – Project README
 
 ## Authors
-- **Or-Ram Atar** | 325004851  
-- **Romi Sinizkey** | 322311457
+- **Or-Ram Atar**
+- **Romi Sinizkey**
 
 ---
 
@@ -16,6 +16,20 @@ The game includes a wide variety of in-game entities: player characters, pedestr
 
 ## Design & Architecture
 The game is built using an **object-oriented architecture**, where each major game component is represented by a dedicated class. The design emphasizes modularity and separation of responsibilities: game loop management, entity logic, AI, resources, collisions, missions, and UI are handled by dedicated modules/managers.
+
+---
+
+## Traffic System (Complete)
+Civilian traffic is a six-phase system layered onto the real map, built so that pure logic/geometry is always unit-testable independently of SFML/`GameManager`:
+
+- **Phase 0 - Groundwork**: `IntersectionBuilder` derives `Intersection`s automatically from perpendicular `RoadSegment` pairs, and associates each authored `Crosswalk` with its road (and, if close enough, its intersection) — nothing is hand-authored beyond the Tiled road/crosswalk layers themselves.
+- **Phase 1 - Pedestrian road awareness**: `RoadAwareness` gives pedestrians pure geometric queries (which road/crosswalk a point is on, legal crossing points) so ambient pedestrians never wander illegally onto a road.
+- **Phase 2 - Vehicle crosswalk yielding**: `CarManager` checks `RoadAwareness` crosswalk occupancy and makes AI vehicles yield to pedestrians already crossing or about to cross, across multiple lanes and opposing traffic.
+- **Phase 3 - Traffic lights**: `TrafficLightController` is a self-contained, pure phase-cycle (Red/Yellow/Green per conflicting axis) with no SFML/world knowledge; `GameManager` owns one per controlled intersection and renders it, vehicles and pedestrians both obey it.
+- **Phase 4 - Intersection management**: `IntersectionManager` adds per-intersection occupancy tracking and a fair FIFO right-of-way queue on top of the traffic lights, guaranteeing deadlock- and starvation-freedom by construction (occupancy is always recomputed fresh each frame, so a queued vehicle is never waiting on a vehicle that itself can never leave).
+- **Phase 5 - Intelligent vehicle routing**: `RoadGraph` (a directed graph over `(roadIndex, direction)` nodes, correctly splitting two-way roads into independent lane-groups) plus `Router` (A* with an admissible straight-line-distance heuristic, mathematically equivalent to Dijkstra, with a capped route cache) give ambient vehicles real destination-based navigation — every planned turn is validated against the vehicle's actual current lane before being executed, so routing can never bypass a red light, a crosswalk yield, or an intersection queue. A route that becomes invalid is recalculated once, then falls back to random wandering rather than getting stuck. Press **F9** in-game to overlay detected intersections/crosswalks and each routed vehicle's current planned path.
+
+All six phases are covered by the deterministic regression suite in `tests/RegressionTests.cpp`, including a bounded six-phase end-to-end smoke test that exercises pedestrian crossing, vehicle yielding, red-light stopping, intersection occupancy, and route-following together in a single real-map run.
 
 ### Core Entities (High-Level)
 - **GameManager**  
@@ -186,10 +200,28 @@ No additional notes.
 ---
 
 ## Build / Run
-> Fill this section according to your actual build system (CMake/Makefile/SFML setup).
 
-Example:
+**Requirements (Windows)**: CMake 3.26+, a C++ compiler with C++17 support, and [SFML 2.6.1](https://www.sfml-dev.org/download/sfml/2.6.1/) installed at `C:/SFML/SFML-2.6.1` (the path the root `CMakeLists.txt` expects).
+
 ```bash
 cmake -S . -B build
 cmake --build build
-./build/GTA
+./build/oop2_ex04.exe    # or build/Debug/oop2_ex04.exe, depending on your generator
+```
+
+The regression test suite builds alongside the game by default (`BUILD_REGRESSION_TESTS` option, `ON`):
+
+```bash
+./build/oop2_ex04_tests.exe
+```
+
+### In-game controls
+- **WASD** - move on foot / drive
+- **F9** - toggle the debug overlay (detected intersections, crosswalks, and each routed vehicle's current planned path)
+- **F11** - toggle fullscreen
+- **Esc** - pause menu
+
+---
+
+## Project Status
+Phases 0-5 of the traffic system (groundwork, pedestrian road awareness, vehicle crosswalk yielding, traffic lights, intersection management, and intelligent vehicle routing) are complete, merged into `main`, and covered by a deterministic regression suite plus ASan/UBSan verification. See `phase2_summary.md` for the full consolidated report.
