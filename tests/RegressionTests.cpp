@@ -2402,11 +2402,13 @@ bool testRouteRecoversFromInvalidPlannedTurn(GameManager& game) {
         return pass;
     const auto& roads = carManager->getRoads();
     const RoadGraph& graph = game.getRoadGraph();
+    Router& router = game.getRouter();
     pass &= check(!roads.empty() && graph.nodeCount() > 1, "Invalid-route test: real map has roads and graph nodes");
     if (roads.empty() || graph.nodeCount() < 2)
         return pass;
 
     sf::Vector2f startPos = roads[0].getLaneEdge(0, true);
+    std::string startDir = RoadAwareness::actualLaneDirection(roads[0], 0);
     // See Route-completion test's comment on why this matters - keeps
     // CarManager's stuck-vehicle safety valve from silently recycling
     // this vehicle out from under the test if it's ever off-screen on
@@ -2414,26 +2416,43 @@ bool testRouteRecoversFromInvalidPlannedTurn(GameManager& game) {
     game.setGameViewSizeForTesting({ 6000.f, 6000.f });
     game.setGameViewCenterForTesting(startPos);
 
-    Vehicle* vehicle = carManager->spawnVehicleForTesting(0, 0, startPos,
-        RoadAwareness::actualLaneDirection(roads[0], 0));
+    Vehicle* vehicle = carManager->spawnVehicleForTesting(0, 0, startPos, startDir);
     pass &= check(vehicle != nullptr, "Invalid-route test: test vehicle spawned successfully");
     if (!vehicle)
         return pass;
 
+    // Determinism fix: destinationCandidate must be a node the Router can
+    // actually find a path to from the vehicle's real starting node, not
+    // merely "any node on a different road". Without this check, an
+    // unreachable pick (e.g. across a one-way-only boundary in the
+    // directed graph) makes tryFollowRoute's own recalculation attempt
+    // fail via ensureRoute() before it ever re-validates a real turn,
+    // silently handing the whole rest of the test to CarManager's
+    // ordinary ambient-wandering fallback - which has no destination to
+    // aim for and can, rarely, take longer than this test's bound to
+    // happen off this road by chance. Verifying reachability up front
+    // (exactly like production's assignRandomDestination and the
+    // six-phase smoke test already do) guarantees the recalculation this
+    // test is actually meant to exercise gets a real chance to run, with
+    // no change to CarManager/production behavior and no change to the
+    // assertion below.
+    std::size_t startNode = graph.findNode(0, startDir);
     std::size_t destinationCandidate = RoadGraph::npos;
     std::size_t bogusNode = RoadGraph::npos;
-    for (std::size_t n = 0; n < graph.nodeCount(); ++n) {
-        if (graph.node(n).roadIndex == 0)
-            continue;
-        if (destinationCandidate == RoadGraph::npos)
-            destinationCandidate = n;
-        else if (bogusNode == RoadGraph::npos) {
-            bogusNode = n;
-            break;
+    if (startNode != RoadGraph::npos) {
+        for (std::size_t n = 0; n < graph.nodeCount(); ++n) {
+            if (graph.node(n).roadIndex == 0)
+                continue;
+            if (destinationCandidate == RoadGraph::npos && !router.findRoute(graph, startNode, n).empty())
+                destinationCandidate = n;
+            else if (bogusNode == RoadGraph::npos)
+                bogusNode = n;
+            if (destinationCandidate != RoadGraph::npos && bogusNode != RoadGraph::npos)
+                break;
         }
     }
     pass &= check(destinationCandidate != RoadGraph::npos && bogusNode != RoadGraph::npos,
-        "Invalid-route test: at least two other nodes exist to use as a destination and a bogus next step");
+        "Invalid-route test: a reachable destination and a distinct bogus next step both exist");
     if (destinationCandidate == RoadGraph::npos || bogusNode == RoadGraph::npos) {
         parkVehicleFarAway(vehicle);
         return pass;
